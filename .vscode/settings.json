@@ -26,15 +26,24 @@
     "[toml]": {
         "editor.defaultFormatter": "tamasfe.even-better-toml"
     },
+    "basedpyright.analysis.exclude": [
+        "**/.venv/**",
+        "**/__pycache__/**",
+        "**/.*",
+        "**/node_modules"
+    ],
     "breadcrumbs.enabled": true,
     "chat.disableAIFeatures": false,
     "claudeCode.hideOnboarding": true,
     "claudeCode.preferredLocation": "panel",
+    "editor.accessibilitySupport": "off",
     "editor.codeActionsOnSave": {
         "source.organizeImports.ruff": "always"
     },
     "editor.formatOnSave": true,
     "editor.minimap.enabled": false,
+    "editor.textMateWebAssembly": true,
+    "editor.experimentalGpuAcceleration": "on",
     "evenBetterToml.formatter.alignComments": true,
     "evenBetterToml.formatter.alignEntries": true,
     "evenBetterToml.formatter.arrayAutoCollapse": false,
@@ -48,26 +57,26 @@
     "explorer.confirmDragAndDrop": false,
     "files.autoSave": "afterDelay",
     "files.exclude": {
+        ".pytest_cache": true,
+        ".ruff_cache": true,
         ".venv/.gitignore": true,
         ".venv/.lock": true,
         ".venv/**/*.dist-info": true,
         ".venv/**/*.pth": true,
+        ".venv/**/*.pyx": true,
         ".venv/**/*.so": true,
+        ".venv/**/py.typed": true,
         ".venv/bin": true,
         ".venv/CACHEDIR.TAG": true,
         ".venv/etc": true,
         ".venv/include/": true,
-        ".venv/**/*.pyx": true,
-        ".venv/**/py.typed": true,
         ".venv/pyvenv.cfg": true,
         ".venv/requirements.txt": true,
         ".venv/share": true,
         ".venv/tests-requirements.txt": true,
         "**/__pycache__": true,
         "**/.ipynb_checkpoints": true,
-        "**/*.egg-info": true,
-        ".pytest_cache": true,
-        ".ruff_cache": true
+        "**/*.egg-info": true
     },
     "files.watcherExclude": {
         "**/.venv/**": true,
@@ -76,6 +85,7 @@
     "git.autofetch": true,
     "git.confirmSync": false,
     "git.detectWorktrees": false,
+    "indentRainbow.ignoreErrorLanguages": ["markdown", "python"],
     "indentRainbow.indicatorStyle": "light",
     "indentRainbow.lightIndicatorStyleLineWidth": 4,
     "json.schemaDownload.trustedDomains": {
@@ -96,8 +106,15 @@
     "notebook.formatOnSave.enabled": true,
     "notebook.globalToolbar": false,
     "notebook.showCellStatusBar": "visibleAfterExecute",
+    "pixi-code.pixiExecutable": "/Users/koshmandmitry/.pixi/bin/pixi",
     "prettier.tabWidth": 4,
     "prettier.trailingComma": "none",
+    "python.analysis.exclude": [
+        "**/.venv/**",
+        "**/__pycache__/**",
+        "**/.*",
+        "**/node_modules"
+    ],
     // Pylance low-memory mode, against one 0.5-2.5 GB Pylance per window. It changes these defaults:
     // - indexing: false - no index of installed packages and workspace files, so no auto-import
     //   completions or add-import fixes for names not imported yet, and only open files in
@@ -108,43 +125,31 @@
     // - exclude: ["**"] - overridden by python.analysis.exclude below, which is set explicitly.
     // Any of these set explicitly here wins over the mode; "default" restores the normal mode.
     "python.analysis.languageServerMode": "light",
-    "python.analysis.exclude": [
-        "**/.venv/**",
-        "**/__pycache__/**",
-        "**/.*",
-        "**/node_modules"
-    ],
-    "basedpyright.analysis.exclude": [
-        "**/.venv/**",
-        "**/__pycache__/**",
-        "**/.*",
-        "**/node_modules"
-    ],
     "ruff.lineLength": 100,
     "search.exclude": {
         "**/.venv": true,
         "**/.worktrees": true
     },
+    "shfmt.executablePath": "/opt/homebrew/bin/shfmt",
     "sql-formatter.uppercase": true,
+    "task.autoDetect": "off",
     "task.problemMatchers.neverPrompt": {
         "python": true,
         "shell": true
     },
-    "window.title": "${rootName}",
-    "window.autoDetectColorScheme": true,
-    "window.newWindowDimensions": "fullscreen",
-    "workbench.colorTheme": "Light Modern",
-    "workbench.preferredDarkColorTheme": "Dark Modern",
-    "editor.accessibilitySupport": "off",
-    "task.autoDetect": "off",
-    "todo-tree.ripgrep.ripgrep": "/opt/homebrew/bin/rg",
     "terminal.integrated.commandsToSkipShell": [
         "-workbench.action.terminal.selectAll"
     ],
+    "todo-tree.ripgrep.ripgrep": "/opt/homebrew/bin/rg",
+    "window.autoDetectColorScheme": true,
+    "window.newWindowDimensions": "fullscreen",
+    "window.title": "${rootName}",
+    "workbench.colorTheme": "Light Modern",
     "workbench.editorAssociations": {
-        "*.md": "default",
-        "*.markdown": "default"
+        "*.markdown": "default",
+        "*.md": "default"
     },
+    "workbench.preferredDarkColorTheme": "Dark Modern",
     "workbench.startupEditor": "none",
     "yaml.disableSchemaDetection": [
         "**/.github/workflows/*.yml",
@@ -153,8 +158,5 @@
         "**/.gitea/workflows/*.yaml",
         "**/.forgejo/workflows/*.yml",
         "**/.forgejo/workflows/*.yaml"
-    ],
-    "indentRainbow.ignoreErrorLanguages": ["markdown", "python"],
-    "shfmt.executablePath": "/opt/homebrew/bin/shfmt",
-    "pixi-code.pixiExecutable": "/Users/koshmandmitry/.pixi/bin/pixi"
+    ]
 }

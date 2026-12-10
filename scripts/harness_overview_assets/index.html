@@ -94,11 +94,10 @@ function usageBlock(h) {
   const rows = (u.rows || []).map(r => {
     const level = r.used >= 90 ? 'bad' : r.used >= 70 ? 'warn' : 'ok';
     const costObj = r.window_kind === 'session' ? sessCost : (r.window_kind === 'week' ? weekCost : null);
-    const costPart = costObj ? `<span title="${esc(costObj.title)}">(local usage equivalent to ${esc(costObj.text)} API)</span>` : '';
-    const resetPart = r.resets ? `resets ${esc(r.resets)}` : '';
-    const subParts = [resetPart, costPart].filter(Boolean).join(' ');
+    const costLine = costObj ? `<div class="kv" title="${esc(costObj.title)}">local usage equivalent to ${esc(costObj.text)} API</div>` : '';
+    const resetLine = r.resets ? `<div class="kv">resets ${esc(r.resets)}</div>` : '';
     return `<div class="urow"><div class="ulabel"><span>${esc(r.label)}</span><b>${r.used}%</b></div>
-      <div class="ubar"><i class="${level}" style="width:${Math.min(100, r.used)}%"></i></div>${subParts ? `<div class="kv">${subParts}</div>` : ''}</div>`;
+      <div class="ubar"><i class="${level}" style="width:${Math.min(100, r.used)}%"></i></div>${resetLine}${costLine}</div>`;
   }).join('');
   return `<dd>${u.plan ? `<span class="chip">${esc(u.plan)} plan</span>` : ''}${rows || `<div class="muted">no limits exposed</div>${fallbackCostLine}`}${resets}
     <div class="kv">${esc(u.source)}${u.as_of && u.as_of !== 'now' ? ` · as of ${esc(u.as_of)}` : ''}${u.raw ? ` · <a href="#" class="rawlink" data-k="${h.key}">raw output</a>` : ''}${page}</div></dd>`;

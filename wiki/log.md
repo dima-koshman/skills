@@ -1,5 +1,9 @@
 # Knowledge history
 
+## 2026-12-09
+
+- **Creation**: Added [PostgreSQL TOAST](/software-engineering/distributed-systems/postgres-toast.md) (out-of-line storage, compression vs `STORAGE EXTERNAL`, byte-range slicing, and `pg_column_size`) and [TOCTOU](/software-engineering/reliability/toctou.md) (check-then-act races, database `SELECT ... FOR UPDATE` / conditional `UPDATE` fixes, and streaming validation). Both are drafts.
+
 ## 2026-11-18
 
 - **Creation**: [Betting and Building in Cycles](/software-engineering/planning/betting-and-building.md), from Dima's notes on parts 2 and 3 of Shape Up: cycles and cool-down, betting versus planning, the circuit breaker, handing over whole projects (with the research on autonomy), scopes split by structure, discovered tasks and the hill chart, scope hammering and QA. [Shape Up](/software-engineering/planning/shape-up.md) links to it. Draft.

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local Harness Effectiveness Report</title>
+<style>
+/* __EFFECTIVENESS_CSS__ */
+</style>
+</head>
+<body class="he-standalone-body">
+<div class="he-standalone-wrap">
+  <div id="report-root"></div>
+</div>
+<script>
+const REPORT_DATA = __REPORT_DATA_JSON__;
+__EFFECTIVENESS_JS__
+window.renderHarnessEffectiveness(document.getElementById("report-root"), REPORT_DATA, { embedded: false });
+</script>
+</body>
+</html>

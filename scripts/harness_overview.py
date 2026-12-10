@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a browsable HTML overview of what every coding-agent harness on this machine can do and how it is told to
-behave: MCP servers (connection status, tools, token cost), skills, plugins, config files, instruction text, tool
-search and subscription usage.
+behave: local token usage and prompt-cache effectiveness, MCP servers (connection status, tools, token cost), skills,
+plugins, config files, instruction text, tool search and subscription usage.
 
     Claude Code  `claude mcp list` (health-checked), `claude plugin list --json`, `claude -p /usage`, skills and
                  CLAUDE.md files on disk, ENABLE_TOOL_SEARCH from settings/env
@@ -9,9 +9,11 @@ search and subscription usage.
                  prompt-input` (the exact model-visible prompt), rate limits from `codex app-server` (account/rateLimits/read)
     OpenCode     v2 server API (`opencode api GET /api/{config,agent,mcp,skill,plugin}`), `opencode stats`, AGENTS.md
     Antigravity  ~/.gemini/config/mcp_config.json, its skill roots, `agy plugin list`, `agy -p /quota`, GEMINI.md
+    Effectiveness  `.agents/skills/harness-effectiveness/scripts/generate_report.py` (`ccusage` 7d/30d/all + `summarize.jq`)
 
 Scope: `global` (default) runs every harness from an empty directory outside any project, so the page shows only
-global configuration; `project` runs them from --project, adding that project's MCP servers, skills and instructions.
+global configuration; `project` runs them from --project, adding that project's MCP servers, skills and instructions
+(local token effectiveness logs remain machine-wide across all projects).
 
 Every MCP server whose config this script can read is probed with `initialize` + `tools/list` (once per distinct
 config, shared across harnesses, after the harnesses' own health checks) for its tools. Token counts use tiktoken's
@@ -21,13 +23,15 @@ estimates for every harness. explorer.html browses servers' tools, skills, plugi
 Secrets never reach the page: headers and env are not recorded, every value from ~/.config/direnv/env/**/*.env is
 redacted, token-like strings are masked, and the output is deleted if a known value still slips through.
 
-Output (default <repo>/dev/harness-overview/, git-ignored): index.html, explorer.html, style.css, data/*.js.
+Output (default <repo>/dev/harness-overview/, git-ignored): index.html, explorer.html, style.css,
+effectiveness.{css,js}, data/*.js.
 
-Usage: harness_overview.py [--scope global|project] [--project DIR] [--out DIR] [--no-usage] [--open]
+Usage: harness_overview.py [--scope global|project] [--harnesses LIST] [--project DIR] [--out DIR] [--no-usage] [--no-capture] [--no-effectiveness] [--open]
 """
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -42,9 +46,10 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zoneinfo
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # no scripts/__pycache__ for the sibling import below
@@ -53,6 +58,9 @@ import llm_capture  # noqa: E402  # sibling import after disabling bytecode writ
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
 ASSETS = Path(__file__).resolve().parent / "harness_overview_assets"
+EFFECTIVENESS_SKILL = REPO / ".agents/skills/harness-effectiveness"
+EFFECTIVENESS_ASSETS = EFFECTIVENESS_SKILL / "assets"
+EFFECTIVENESS_SCRIPT = EFFECTIVENESS_SKILL / "scripts/generate_report.py"
 GLOBAL_CWD = (
     HOME / ".cache/harness-overview/global"
 )  # empty, outside any project: what a harness sees with no project
@@ -1035,11 +1043,21 @@ def claude(cwd: Path, project: Path | None, usage: bool) -> Harness:
         for label, used, resets in re.findall(
             r"^(Current [^:]+): (\d+)% used(?: · resets (.+))?$", raw, re.M
         ):
+            clean_label = label.removeprefix("Current ").capitalize()
+            lower_lbl = clean_label.lower()
+            window_kind = (
+                "session"
+                if "session" in lower_lbl
+                else ("week" if "week" in lower_lbl else None)
+            )
+            reset_dt = parse_claude_reset(resets)
             rows.append(
                 {
-                    "label": label.removeprefix("Current ").capitalize(),
+                    "label": clean_label,
                     "used": int(used),
                     "resets": resets,
+                    "window_kind": window_kind,
+                    "resets_at": reset_dt.isoformat() if reset_dt else None,
                 }
             )
         h.usage = {
@@ -1326,11 +1344,19 @@ def codex(cwd: Path, project: Path | None, usage: bool) -> Harness:
                     if minutes == 10080
                     else f"{minutes // 60} h window"
                 )
+                window_kind = (
+                    "session"
+                    if minutes == 300
+                    else ("week" if minutes == 10080 else None)
+                )
+                reset_dt = parse_reset_dt(w.get("resetsAt"))
                 rows.append(
                     {
                         "label": label,
                         "used": round(w.get("usedPercent", 0)),
                         "resets": local_time(w.get("resetsAt")),
+                        "window_kind": window_kind,
+                        "resets_at": reset_dt.isoformat() if reset_dt else None,
                     }
                 )
         credits = result.get("rateLimitResetCredits") or {}
@@ -1760,13 +1786,26 @@ def antigravity(cwd: Path, project: Path | None, usage: bool) -> Harness:
         for group, label, remaining, resets in re.findall(
             r"^([^\t\n]+)\t([^\t\n]+)\t(\d+)%\t(\S+)$", raw, re.M
         ):
+            clean_suffix = label.replace(" Limit Remaining", "").lower()
+            window_kind = (
+                "session"
+                if any(
+                    tok in clean_suffix
+                    for tok in ("five hour", "5 hour", "5-hour", "5h", "session")
+                )
+                else ("week" if "week" in clean_suffix else None)
+            )
+            reset_dt = parse_reset_dt(resets)
             rows.append(
                 {
-                    "label": f"{group}: {label.replace(' Limit Remaining', '').lower()}",
+                    "label": f"{group}: {clean_suffix}",
                     "used": 100 - int(remaining),
                     "resets": local_time(resets),
+                    "window_kind": window_kind,
+                    "resets_at": reset_dt.isoformat() if reset_dt else None,
                 }
             )
+        rows = sort_agy_usage_rows(rows)
         h.usage = {
             "source": "agy -p /quota",
             "as_of": "now",
@@ -1853,9 +1892,276 @@ def antigravity(cwd: Path, project: Path | None, usage: bool) -> Harness:
 # ---------------------------------------------------------------- output
 
 
+DEFAULT_HARNESSES = "claude,codex,agy,opencode"
+_HARNESS_ALIASES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "agy": "agy",
+    "antigravity": "agy",
+    "opencode": "opencode",
+}
+_COLLECTOR_REGISTRY = {
+    "claude": ("Claude Code", claude),
+    "codex": ("Codex", codex),
+    "agy": ("Antigravity", antigravity),
+    "opencode": ("OpenCode", opencode),
+}
+
+
+def parse_harnesses(spec: str) -> list[str]:
+    """Parse a comma/whitespace-separated harness list into canonical ordered keys."""
+    tokens = [
+        part.strip().lower() for part in re.split(r"[\s,]+", spec) if part.strip()
+    ]
+    if not tokens:
+        raise ValueError(
+            "At least one harness must be specified (claude, codex, agy, opencode)."
+        )
+
+    selected: list[str] = []
+    for token in tokens:
+        key = _HARNESS_ALIASES.get(token)
+        if key is None:
+            raise ValueError(
+                f"Unknown harness {token!r}; expected claude, codex, agy, or opencode."
+            )
+        if key not in selected:
+            selected.append(key)
+
+    return selected
+
+
+def sort_agy_usage_rows(rows: list[dict]) -> list[dict]:
+    """Keep first-seen model group order and place 5-hour limits before weekly limits."""
+    group_order: dict[str, int] = {}
+
+    def _window_rank(suffix: str) -> int:
+        lower = suffix.lower()
+        if any(
+            token in lower
+            for token in ("five hour", "5 hour", "5-hour", "5h", "session")
+        ):
+            return 0
+        if "week" in lower:
+            return 1
+        return 2
+
+    def _sort_key(row: dict) -> tuple[int, int]:
+        label = str(row.get("label", ""))
+        group, sep, suffix = label.partition(": ")
+        if not sep:
+            group, suffix = "", label
+        if group not in group_order:
+            group_order[group] = len(group_order)
+        return (group_order[group], _window_rank(suffix))
+
+    return sorted(rows, key=_sort_key)
+
+
 def write_js(path: Path, statement: str) -> str:
     path.write_text(statement)
     return statement
+
+
+def parse_reset_dt(value: float | str | None) -> datetime | None:
+    """Parse a Unix timestamp or ISO-8601 reset time into a UTC-aware datetime."""
+    if value in (None, ""):
+        return None
+
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+
+        text = str(value).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", text):
+            return datetime.fromtimestamp(float(text), tz=timezone.utc)
+
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OSError):
+        return None
+
+
+def parse_claude_reset(
+    text: str | None, now: datetime | None = None
+) -> datetime | None:
+    """Parse Claude /usage reset strings like 'Dec 10 at 3pm (Asia/Baku)' into UTC."""
+    if not text or not text.strip():
+        return None
+
+    match = re.match(
+        r"^\s*(?:([A-Za-z]{3})\s+(\d{1,2})\s+at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?\s*$",
+        text.strip(),
+        re.I,
+    )
+    if not match:
+        return None
+
+    month_str, day_str, hour_str, minute_str, ampm, tz_name = match.groups()
+    ref_utc = now or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+
+    tz: object
+    if tz_name:
+        try:
+            tz = zoneinfo.ZoneInfo(tz_name.strip())
+        except zoneinfo.ZoneInfoNotFoundError:
+            tz = datetime.now().astimezone().tzinfo or timezone.utc
+    else:
+        tz = datetime.now().astimezone().tzinfo or timezone.utc
+
+    ref_local = ref_utc.astimezone(tz)
+    hour = int(hour_str) % 12 + (12 if ampm.lower() == "pm" else 0)
+    minute = int(minute_str or 0)
+
+    if month_str and day_str:
+        month_num = datetime.strptime(month_str.title(), "%b").month
+        day_num = int(day_str)
+        candidate = datetime(
+            ref_local.year, month_num, day_num, hour, minute, tzinfo=tz
+        )
+        if (ref_local - candidate).days > 180:
+            candidate = candidate.replace(year=ref_local.year + 1)
+        elif (candidate - ref_local).days > 180:
+            candidate = candidate.replace(year=ref_local.year - 1)
+    else:
+        candidate = ref_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if (ref_local - candidate).total_seconds() > 300:
+            candidate = candidate + timedelta(days=1)
+
+    return candidate.astimezone(timezone.utc)
+
+
+def extract_quota_windows(
+    harnesses: list[dict],
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Derive per-harness session (5h) and week (7d) UTC ranges from live usage rows."""
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for h in harnesses:
+        key = h.get("key")
+        if not key:
+            continue
+
+        eff_key = "antigravity" if key == "agy" else key
+        rows = (h.get("usage") or {}).get("rows") or []
+        win_map: dict[str, dict[str, str]] = {}
+        for row in rows:
+            kind = row.get("window_kind")
+            if kind not in ("session", "week"):
+                continue
+
+            reset_dt = parse_reset_dt(row.get("resets_at"))
+            if reset_dt is None:
+                continue
+
+            is_all_models = "all models" in str(row.get("label", "")).lower()
+            if kind in win_map and not (kind == "week" and is_all_models):
+                continue
+
+            duration = timedelta(hours=5) if kind == "session" else timedelta(days=7)
+            win_map[kind] = {
+                "start": (reset_dt - duration).isoformat(),
+                "end": reset_dt.isoformat(),
+                "source": f"{key} quota reset",
+            }
+
+        if win_map:
+            out[eff_key] = win_map
+
+    return out
+
+
+def _load_effectiveness_module():
+    if not EFFECTIVENESS_SCRIPT.is_file():
+        raise FileNotFoundError(f"missing script: {EFFECTIVENESS_SCRIPT}")
+
+    spec = importlib.util.spec_from_file_location(
+        "harness_effectiveness_generate_report", EFFECTIVENESS_SCRIPT
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {EFFECTIVENESS_SCRIPT}")
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fetch_effectiveness_snapshots(
+    from_dir: Path | None = None,
+    harnesses: list[str] | None = None,
+) -> dict:
+    try:
+        module = _load_effectiveness_module()
+        return {
+            "module": module,
+            "snapshots": module.fetch_ccusage_snapshots(
+                from_dir=from_dir,
+                verify_jq=True,
+                harnesses=harnesses,
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001  # keep overview build working even if ccusage is absent/broken
+        return {"error": str(exc)}
+
+
+def _build_effectiveness_from_snapshots(
+    bundle: dict,
+    quota_windows: dict[str, dict[str, dict[str, str]]] | None = None,
+) -> dict:
+    if "error" in bundle:
+        return {"error": bundle["error"]}
+
+    try:
+        return bundle["module"].build_report_data_from_snapshots(
+            bundle["snapshots"], quota_windows=quota_windows
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def collect_effectiveness(
+    from_dir: Path | None = None,
+    harnesses: list[str] | None = None,
+    quota_windows: dict[str, dict[str, dict[str, str]]] | None = None,
+) -> dict:
+    """Collect local token usage and prompt-cache effectiveness via the harness-effectiveness skill."""
+    bundle = _fetch_effectiveness_snapshots(from_dir=from_dir, harnesses=harnesses)
+    return _build_effectiveness_from_snapshots(bundle, quota_windows=quota_windows)
+
+
+def _format_effectiveness_summary(eff: dict) -> str:
+    if eff.get("skipped"):
+        return "skipped (--no-effectiveness)"
+    if eff.get("error"):
+        return f"error ({eff['error']})"
+
+    parts = []
+    for key in eff.get("windowOrder", []):
+        win = (eff.get("windows") or {}).get(key, {})
+        tot = win.get("totals") or {}
+        proc = tot.get("processedTokens") or 0
+        pct = tot.get("cacheReadPercent")
+        pct_str = f"{pct:.1f}%" if pct is not None else "N/A"
+        cost = tot.get("apiCost")
+        cost_str = f", ${cost:,.2f}" if cost is not None else ""
+        if proc >= 1_000_000_000:
+            proc_str = f"{proc / 1e9:.2f}B"
+        elif proc >= 1_000_000:
+            proc_str = f"{proc / 1e6:.1f}M"
+        elif proc >= 1_000:
+            proc_str = f"{proc / 1e3:.1f}K"
+        else:
+            proc_str = str(proc)
+
+        parts.append(
+            f"[{key}] {win.get('totalSessions', 0)} sess, {proc_str} tok, {pct_str} cache{cost_str}"
+        )
+    return " | ".join(parts) if parts else "empty"
 
 
 def main() -> None:
@@ -1867,6 +2173,11 @@ def main() -> None:
         choices=["global", "project"],
         default="global",
         help="global: only global config (default); project: as seen from --project",
+    )
+    parser.add_argument(
+        "--harnesses",
+        default=DEFAULT_HARNESSES,
+        help=f"comma-separated harnesses to include in column order (default: {DEFAULT_HARNESSES})",
     )
     parser.add_argument(
         "--project",
@@ -1885,6 +2196,11 @@ def main() -> None:
         "--no-capture",
         action="store_true",
         help="skip capturing the model requests through a local mock API",
+    )
+    parser.add_argument(
+        "--no-effectiveness",
+        action="store_true",
+        help="skip collecting local token usage and prompt-cache effectiveness via ccusage",
     )
     parser.add_argument(
         "--opencode-console",
@@ -1907,13 +2223,29 @@ def main() -> None:
     cwd = project or GLOBAL_CWD
     GLOBAL_CWD.mkdir(parents=True, exist_ok=True)
 
+    try:
+        selected_keys = parse_harnesses(args.harnesses)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    with PROBE_LOCK:
+        NATIVE_CHECKS[:] = [k for k in ("claude", "opencode") if k in selected_keys]
+        if NATIVE_CHECKS:
+            NATIVE_DONE.clear()
+        else:
+            NATIVE_DONE.set()
+
     collectors = {
-        "Claude Code": claude,
-        "Codex": codex,
-        "OpenCode": opencode,
-        "Antigravity": antigravity,
+        _COLLECTOR_REGISTRY[key][0]: _COLLECTOR_REGISTRY[key][1]
+        for key in selected_keys
     }
-    with ThreadPoolExecutor(max_workers=len(collectors)) as pool:
+    workers = len(collectors) + (0 if args.no_effectiveness else 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        eff_future = (
+            None
+            if args.no_effectiveness
+            else pool.submit(_fetch_effectiveness_snapshots, None, selected_keys)
+        )
         futures = {
             name: pool.submit(fn, cwd, project, not args.no_usage)
             for name, fn in collectors.items()
@@ -1935,6 +2267,14 @@ def main() -> None:
             )
             h.usage["page"] = USAGE_PAGES.get(h.key, "")
             harnesses.append(asdict(h))
+        if eff_future is None:
+            effectiveness = {"skipped": True}
+        else:
+            quota_windows = extract_quota_windows(harnesses)
+            effectiveness = _build_effectiveness_from_snapshots(
+                eff_future.result(), quota_windows=quota_windows
+            )
+        print(f"Effectiveness  {_format_effectiveness_summary(effectiveness)}")
     PROBE_POOL.shutdown(wait=False, cancel_futures=True)
 
     out = Path(args.out).expanduser().resolve()
@@ -1943,6 +2283,10 @@ def main() -> None:
     data_dir.mkdir(parents=True)
     for asset in ASSETS.iterdir():
         shutil.copy(asset, out / asset.name)
+    for shared_name in ("effectiveness.css", "effectiveness.js"):
+        shared_asset = EFFECTIVENESS_ASSETS / shared_name
+        if shared_asset.is_file():
+            shutil.copy(shared_asset, out / shared_name)
     overview = {
         "scope": args.scope,
         "project": tilde(project) if project else None,
@@ -1950,6 +2294,7 @@ def main() -> None:
         "tokenizer": TOKENIZER,
         "generated": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
         "harnesses": harnesses,
+        "effectiveness": effectiveness,
     }
     sections = [
         {"kind": kind, "name": name, "pages": []} for kind, name in SECTIONS.items()

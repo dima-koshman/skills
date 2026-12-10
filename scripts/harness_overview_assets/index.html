@@ -5,18 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Harness overview</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="effectiveness.css">
 <script src="data/overview.js"></script>
+<script src="effectiveness.js"></script>
 </head>
 <body>
-<header class="top">
+<header class="top" id="top">
   <h1>Harness overview</h1>
   <span class="scope" id="scope"></span>
   <span class="meta" id="meta"></span>
-  <nav><a href="#summary">Summary</a><a href="#prompts">Prompts</a><a href="#mcp">MCP</a><a href="#skills">Skills</a><a href="#plugins">Plugins</a><a href="explorer.html#/" target="_blank">Explorer ↗</a></nav>
+  <nav><a href="#summary">Summary</a><a href="#effectiveness">Effectiveness</a><a href="#prompts">Prompts</a><a href="#mcp">MCP</a><a href="#skills">Skills</a><a href="#plugins">Plugins</a><a href="explorer.html#/" target="_blank">Explorer ↗</a></nav>
   <input type="search" id="q" placeholder="Filter servers, skills, plugins…">
 </header>
 <main>
   <section id="summary"><div class="cards" id="cards"></div></section>
+  <section id="effectiveness"><h2>Local token usage &amp; effectiveness <small id="effnote"></small></h2><div id="effectiveness-root"></div></section>
   <section id="prompts"><h2>Prompts <small id="promptnote"></small></h2><div class="cards" id="promptgrid"></div></section>
   <section id="mcp"><h2>MCP servers <small id="mcpnote"></small>
     <label class="toggle"><input type="checkbox" id="mcpdiff"> only differences</label></h2><div class="tablewrap"><table id="mcptable"></table></div></section>
@@ -24,6 +27,14 @@
     <label class="toggle"><input type="checkbox" id="skilldiff"> only differences</label></h2><div class="tablewrap"><table id="skilltable"></table></div></section>
   <section id="plugins"><h2>Plugins <small>click for the plugin's files; docs ↗ for its homepage</small></h2><div class="plugins" id="plugingrid"></div></section>
 </main>
+<aside id="floatnav" class="floatnav" aria-label="Section navigation">
+  <a href="#top" data-nav="top">↑ Top</a>
+  <a href="#effectiveness" data-nav="effectiveness">Local token usage</a>
+  <a href="#prompts" data-nav="prompts">Prompts</a>
+  <a href="#mcp" data-nav="mcp">MCP servers</a>
+  <a href="#skills" data-nav="skills">Skills</a>
+  <a href="#plugins" data-nav="plugins">Plugins</a>
+</aside>
 <dialog id="popup"><div class="pop"><div class="pophead"><h3 id="poptitle"></h3><button id="popclose" aria-label="Close">×</button></div><pre id="popbody"></pre></div></dialog>
 <script>
 const D = window.OVERVIEW;
@@ -39,6 +50,10 @@ const TS = {on: 'ok', off: 'bad', unsupported: 'bad', 'per model': 'warn'};
 
 el('scope').textContent = D.scope === 'project' ? 'project scope' : 'global scope';
 el('meta').textContent = `${D.project || 'no project: global config only'} · ${D.generated}`;
+el('effnote').textContent = (D.scope === 'project'
+  ? 'local sessions on this machine only across all projects (not filtered to this workspace; excludes web/mobile/other machines in account-wide quotas) · '
+  : 'local sessions on this machine only (excludes web/mobile/other machines counted in account-wide quotas) · ')
+  + 'token counts, cache rate, and offline API-equivalent cost via ccusage';
 el('promptnote').textContent = `what one model call carries (built-in system prompt, tool definitions, injected context), then the ` +
   `${D.scope === 'project' ? 'global and project' : 'global'} instruction files it is built from · tokens ≈ ${D.tokenizer}`;
 const reqTokens = h => (h.request && h.request.parts || []).reduce((a, p) => a + p.tokens, 0);
@@ -46,18 +61,46 @@ el('mcpnote').textContent = `status as each harness sees it · tokens ≈ ${D.to
 
 const mcpTokens = h => h.servers.filter(s => s.status === 'connected').reduce((a, s) => a + (s.tokens || 0), 0);
 
+function effCost(harnessKey, kind) {
+  const eff = D.effectiveness;
+  if (!eff || eff.skipped || eff.error || !eff.windows || !eff.windows[kind]) return null;
+  const effKey = harnessKey === 'agy' ? 'antigravity' : harnessKey;
+  const row = (eff.windows[kind].harnesses || []).find(x => x.harness === effKey);
+  if (!row) return null;
+  if (row.sessionCount === 0 || row.activeDays === 0) return { text: '$0.00', title: 'No local sessions on this machine in this window (quota % above is account-wide)' };
+  if (row.apiCost == null) return null;
+  const v = row.apiCost;
+  const suffix = row.hasUnpricedModels ? '*' : '';
+  const str = (v > 0 && v < 0.005)
+    ? '<$0.01' + suffix
+    : '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + suffix;
+  const title = row.hasUnpricedModels
+    ? `Local sessions on this machine only (${row.sessionCount} session(s); quota % above is account-wide; lower bound excludes unpriced: ${(row.unpricedModels || []).join(', ')})`
+    : `Local sessions on this machine only (${row.sessionCount} session(s)); quota % above is account-wide`;
+  return { text: str, title };
+}
+
 function usageBlock(h) {
   const u = h.usage || {};
   const page = u.page ? ` · <a href="${esc(u.page)}" target="_blank" rel="noopener">usage page ↗</a>` : '';
-  if (!u.source) return `<dd class="muted">not collected${page}</dd>`;
+  const sessCost = effCost(h.key, 'session');
+  const weekCost = effCost(h.key, 'week');
+  const fallbackCostLine = (sessCost || weekCost)
+    ? `<div class="kv">Local usage equivalent to: ${sessCost ? `<span title="${esc(sessCost.title)}">session ${esc(sessCost.text)} API</span>` : ''}${sessCost && weekCost ? ' · ' : ''}${weekCost ? `<span title="${esc(weekCost.title)}">week ${esc(weekCost.text)} API</span>` : ''}</div>`
+    : '';
+  if (!u.source) return `<dd class="muted">not collected${page}${fallbackCostLine}</dd>`;
   const resets = u.resets_available != null ? `<div class="urow"><div class="ulabel"><span>Reset credits</span><b>${u.resets_available} available</b></div>
     ${(u.resets || []).map(r => `<div class="kv">${esc(r.title)} · expires ${esc(r.expires)}</div>`).join('')}</div>` : '';
   const rows = (u.rows || []).map(r => {
     const level = r.used >= 90 ? 'bad' : r.used >= 70 ? 'warn' : 'ok';
+    const costObj = r.window_kind === 'session' ? sessCost : (r.window_kind === 'week' ? weekCost : null);
+    const costPart = costObj ? `<span title="${esc(costObj.title)}">(local usage equivalent to ${esc(costObj.text)} API)</span>` : '';
+    const resetPart = r.resets ? `resets ${esc(r.resets)}` : '';
+    const subParts = [resetPart, costPart].filter(Boolean).join(' ');
     return `<div class="urow"><div class="ulabel"><span>${esc(r.label)}</span><b>${r.used}%</b></div>
-      <div class="ubar"><i class="${level}" style="width:${Math.min(100, r.used)}%"></i></div>${r.resets ? `<div class="kv">resets ${esc(r.resets)}</div>` : ''}</div>`;
+      <div class="ubar"><i class="${level}" style="width:${Math.min(100, r.used)}%"></i></div>${subParts ? `<div class="kv">${subParts}</div>` : ''}</div>`;
   }).join('');
-  return `<dd>${u.plan ? `<span class="chip">${esc(u.plan)} plan</span>` : ''}${rows || '<div class="muted">no limits exposed</div>'}${resets}
+  return `<dd>${u.plan ? `<span class="chip">${esc(u.plan)} plan</span>` : ''}${rows || `<div class="muted">no limits exposed</div>${fallbackCostLine}`}${resets}
     <div class="kv">${esc(u.source)}${u.as_of && u.as_of !== 'now' ? ` · as of ${esc(u.as_of)}` : ''}${u.raw ? ` · <a href="#" class="rawlink" data-k="${h.key}">raw output</a>` : ''}${page}</div></dd>`;
 }
 
@@ -203,7 +246,34 @@ function render() {
   document.querySelectorAll('.plugins li').forEach(li => li.style.display = !q || li.dataset.text.includes(q) ? '' : 'none');
 }
 ['q', 'mcpdiff', 'skilldiff'].forEach(id => el(id).addEventListener('input', render));
+if (typeof window.renderHarnessEffectiveness === 'function') {
+  window.renderHarnessEffectiveness(el('effectiveness-root'), D.effectiveness, { embedded: true });
+}
 plugins(); prompts(); render();
+
+const navLinks = [...document.querySelectorAll('#floatnav a[data-nav]')];
+const navTargets = ['effectiveness', 'prompts', 'mcp', 'skills', 'plugins'].map(id => el(id)).filter(Boolean);
+function updateFloatNav() {
+  if (window.scrollY < 160) {
+    navLinks.forEach(a => a.classList.toggle('active', a.dataset.nav === 'top'));
+    return;
+  }
+  const offset = 110;
+  let current = 'top';
+  for (const sec of navTargets) {
+    if (sec.getBoundingClientRect().top <= offset) current = sec.id;
+  }
+  navLinks.forEach(a => a.classList.toggle('active', a.dataset.nav === current));
+}
+const topLink = document.querySelector('#floatnav a[data-nav="top"]');
+if (topLink) {
+  topLink.addEventListener('click', e => {
+    e.preventDefault();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+}
+window.addEventListener('scroll', updateFloatNav, { passive: true });
+updateFloatNav();
 </script>
 </body>
 </html>

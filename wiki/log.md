@@ -1,8 +1,8 @@
 # Knowledge history
 
-## 2026-12-09
+## 2026-12-11
 
-- **Creation**: Added [PostgreSQL TOAST](/software-engineering/distributed-systems/postgres-toast.md) (out-of-line storage, compression vs `STORAGE EXTERNAL`, byte-range slicing, and `pg_column_size`) and [TOCTOU](/software-engineering/reliability/toctou.md) (check-then-act races, database `SELECT ... FOR UPDATE` / conditional `UPDATE` fixes, and streaming validation). Both are drafts.
+- **Update**: [Tools](/ai-engineering/harness/tools.md#strict-and-non-strict-tools) explains strict and non-strict tools in the OpenAI API, from Dima's question: what `strict` guarantees, the schema rules, the different defaults in Responses and Chat Completions, and what strict does not cover.
 
 ## 2026-11-18
 

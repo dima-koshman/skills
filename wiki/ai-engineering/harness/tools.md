@@ -4,6 +4,7 @@ title: Tools
 aliases:
 - Provider-Side Tools
 - Frontend Tools
+- Strict Tools
 description: 'The primitive that turns an LLM into an agent: functions the model can call to act on and read from
   its environment, by where they run (backend, frontend, provider-side).'
 tags:
@@ -68,9 +69,18 @@ sources:
 - id: frontend-tools-ref-3
   resource: https://gofastmcp.com/apps/fastmcp-app
   title: FastMCP's implementation of MCP apps
+- id: openai-function-calling
+  resource: https://developers.openai.com/api/docs/guides/function-calling
+  title: OpenAI function calling guide
+- id: openai-structured-outputs
+  resource: https://developers.openai.com/api/docs/guides/structured-outputs
+  title: OpenAI Structured Outputs guide
+- id: openai-structured-outputs-launch
+  resource: https://openai.com/index/introducing-structured-outputs-in-the-api/
+  title: Introducing Structured Outputs in the API (August 2024)
 generated:
   by: claude-code/claude-opus-5-5
-  at: '2026-11-18T12:00:00+04:00'
+  at: '2026-12-11T12:00:00+04:00'
 ---
 
 Reference: <https://docs.langchain.com/oss/python/deepagents/tools>
@@ -97,6 +107,29 @@ Tools for LLMs can be generally organized by where they execute:
 - **[Provider-side tools](/ai-engineering/harness/tools.md#provider-side-tools)** — defined and executed by the
   model provider (built-in web search, code execution, etc.); clients just enable
   them in API calls.
+
+## Strict and non-strict tools
+
+In the OpenAI API, a function tool's `strict` flag decides whether the arguments the model writes are
+guaranteed to match the tool's JSON Schema.
+
+- **Strict** (`strict: true`): the API constrains decoding, so the model can only emit tokens that keep the
+  arguments valid against the schema.[^openai-structured-outputs-launch]
+- **Non-strict** (`strict: false`): matching the schema is best effort, so the client has to validate the
+  arguments and handle a bad call.[^openai-function-calling]
+
+Strict mode accepts only a subset of JSON Schema. Every object needs `additionalProperties: false`, and every
+property must be listed in `required`; an optional one is written as a union with
+`null`.[^openai-function-calling] Keywords such as `allOf`, `not` and `if`/`then`/`else` are
+unsupported.[^openai-structured-outputs]
+
+The default differs by API. Chat Completions is non-strict unless asked. The Responses API tries to normalize
+the schema into strict mode, and falls back to non-strict when it can't.[^openai-function-calling]
+
+Strict guarantees the shape, not the values: the model can still pass a well-formed but wrong argument. A
+refusal or a response cut off by the token limit may not match the schema
+either.[^openai-structured-outputs] The first request with a new schema is slower, because the schema is
+processed and then cached.[^openai-structured-outputs-launch]
 
 ## Provider-side tools
 
@@ -139,3 +172,7 @@ Examples:
 - [Google's A2UI](https://a2ui.org)
 - [LangChain's headless tools](https://docs.langchain.com/oss/python/langchain/frontend/headless-tools)
 - [FastMCP's implementation of MCP apps](https://gofastmcp.com/apps/fastmcp-app)
+
+[^openai-function-calling]: OpenAI function calling guide, strict mode section.
+[^openai-structured-outputs]: OpenAI Structured Outputs guide, supported schemas and refusals.
+[^openai-structured-outputs-launch]: OpenAI, Introducing Structured Outputs in the API.

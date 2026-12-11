@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import enum
+import functools
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import zoneinfo
+from collections.abc import Callable
 from typing import Any
 
 
@@ -173,6 +175,7 @@ def build_window_data(
     partial_date: str | None,
     low_cache_floor: int = 500_000,
     harnesses: list[str] | None = None,
+    tokens_by_date: dict[str, dict[str, int]] | None = None,
 ) -> dict[str, Any]:
     """Compute normalized metrics, distributions, and findings for one ccusage payload.
 
@@ -185,6 +188,8 @@ def build_window_data(
         partial_date: Date (YYYY-MM-DD) considered partial/in-progress, or ``None``.
         low_cache_floor: Minimum prompt tokens required for lowest-cache outlier listing.
         harnesses: Optional ordered list of harnesses to include (default: all four).
+        tokens_by_date: Processed tokens per harness and local date, when the payload's own
+            ``daily`` periods are not local calendar days.
 
     Returns:
         Normalized window dictionary ready for ``REPORT_DATA["windows"][key]``.
@@ -244,7 +249,11 @@ def build_window_data(
             if harness_key in daily_by_date[day_date]
         ]
         harness_sessions = sessions_by_harness[harness_key]
-        active_days = len(rows)
+        active_days = (
+            len(rows)
+            if tokens_by_date is None or not rows
+            else max(1, len(tokens_by_date[harness_key]))
+        )
 
         if active_days > 0:
             fresh_input = sum(row["inputTokens"] for row in rows)
@@ -320,9 +329,9 @@ def build_window_data(
         day_agents = daily_by_date.get(day_date, {})
         by_harness = {
             harness_key: (
-                day_agents[harness_key]["totalTokens"]
-                if harness_key in day_agents
-                else 0
+                tokens_by_date[harness_key].get(day_date, 0)
+                if tokens_by_date is not None
+                else day_agents.get(harness_key, {}).get("totalTokens", 0)
             )
             for harness_key in selected_harnesses
         }
@@ -400,8 +409,9 @@ def build_window_data(
 def build_quota_window_data(
     key: str,
     label: str,
-    usage: dict[str, Any],
+    local_usage: dict[str, Any],
     *,
+    usage_since: Callable[[datetime.datetime], dict[str, Any]],
     quota_windows: dict[str, dict[str, dict[str, str]]] | None,
     window_kind: str,
     fallback_hours: float,
@@ -411,17 +421,19 @@ def build_quota_window_data(
     low_cache_floor: int = 50_000,
     harnesses: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Filter session records into per-harness quota-aligned (or rolling fallback) windows.
+    """Build one window in which every harness is measured from its own quota window start.
 
     Args:
         key: Window key (``"session"`` or ``"week"``).
         label: Human-readable tab label (e.g. ``"Session (5h)"`` or ``"Week (7d)"``).
-        usage: Parsed ``ccusage`` payload spanning at least the quota window duration.
+        local_usage: Parsed ``ccusage`` payload grouped by local calendar days and covering the
+            whole window. Used only to split window totals into days.
+        usage_since: Returns the ``ccusage`` payload for usage recorded from an exact instant on.
         quota_windows: Optional mapping ``{harness: {window_kind: {"start": iso, "end": iso, ...}}}``.
         window_kind: Quota window kind (``"session"`` or ``"week"``).
         fallback_hours: Rolling lookback hours when a harness lacks an explicit reset window.
-        now_utc: Current UTC timestamp used as the rolling window end.
-        timezone_name: IANA timezone name for grouping matched sessions by local date.
+        now_utc: Current UTC timestamp, used as the rolling window end.
+        timezone_name: IANA timezone name that defines the local calendar days.
         partial_date: Date (YYYY-MM-DD) considered partial/in-progress, or ``None``.
         low_cache_floor: Minimum prompt tokens required for lowest-cache outlier listing.
         harnesses: Optional ordered list of harnesses to include (default: all four).
@@ -432,214 +444,188 @@ def build_quota_window_data(
     selected_harnesses = _resolve_harnesses(harnesses)
     normalized_quota = _normalize_quota_windows(quota_windows)
     zone = zoneinfo.ZoneInfo(timezone_name)
+    today = now_utc.astimezone(zone).date().isoformat()
 
-    resolved_ranges: dict[str, tuple[datetime.datetime, datetime.datetime, str]] = {}
-    window_ranges_meta: dict[str, dict[str, str]] = {}
+    agents_by_period: dict[str, list[dict[str, Any]]] = {}
+    sessions: list[dict[str, Any]] = []
+    tokens_by_date: dict[str, dict[str, int]] = {}
+    model_days: dict[tuple[str, str], int] = {}
+    window_ranges: dict[str, dict[str, str]] = {}
+    start_dates: list[str] = []
 
     for harness_key in selected_harnesses:
-        explicit = normalized_quota.get(harness_key, {}).get(window_kind)
-        if explicit and explicit.get("start") and explicit.get("end"):
-            start_dt = _parse_iso_utc(explicit["start"])
-            end_dt = _parse_iso_utc(explicit["end"])
-            source = explicit.get("source") or "quota reset"
-        else:
-            end_dt = now_utc
-            start_dt = end_dt - datetime.timedelta(hours=fallback_hours)
-            source = (
-                f"rolling {int(fallback_hours)}h"
-                if fallback_hours < 24
-                else f"rolling {int(fallback_hours // 24)}d"
-            )
-
-        resolved_ranges[harness_key] = (start_dt, end_dt, source)
-        start_local = start_dt.astimezone(zone)
-        end_local = end_dt.astimezone(zone)
-        if start_local.date() == end_local.date():
-            display = (
-                f"{start_local.strftime('%b %d %H:%M')}–{end_local.strftime('%H:%M')}"
-            )
-        else:
-            display = f"{start_local.strftime('%b %d %H:%M')}–{end_local.strftime('%b %d %H:%M')}"
-
-        window_ranges_meta[harness_key] = {
-            "start": start_dt.isoformat(),
-            "end": end_dt.isoformat(),
-            "display": display,
+        start, end, source = _resolve_quota_range(
+            normalized_quota.get(harness_key, {}).get(window_kind),
+            fallback_hours=fallback_hours,
+            now_utc=now_utc,
+        )
+        window_ranges[harness_key] = {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "display": _format_range(start.astimezone(zone), end.astimezone(zone)),
             "source": source,
         }
+        start_date = start.astimezone(zone).date().isoformat()
+        start_dates.append(start_date)
 
-    sessions_raw = usage.get("session") or []
-    matched_raw_by_harness: dict[str, list[tuple[dict[str, Any], str]]] = {
-        harness_key: [] for harness_key in selected_harnesses
-    }
-    sessions_by_harness: dict[str, list[dict[str, Any]]] = {
-        harness_key: [] for harness_key in selected_harnesses
-    }
-    all_scoped_sessions: list[dict[str, Any]] = []
-    daily_totals_by_date: dict[str, dict[str, int]] = {}
+        payload = usage_since(start)
+        rows = []
+        for period, row in _iter_agent_rows(payload, harness_key):
+            rows.append(row)
+            agents_by_period.setdefault(period, []).append(row)
 
-    for session_entry in sessions_raw:
-        agent_name = session_entry.get("agent")
-        if agent_name not in matched_raw_by_harness:
-            continue
-
-        last_activity_raw = (session_entry.get("metadata") or {}).get("lastActivity")
-        activity_dt = _parse_iso_utc(last_activity_raw)
-        if activity_dt is None:
-            continue
-
-        start_dt, end_dt, _ = resolved_ranges[agent_name]
-        if not (start_dt <= activity_dt <= end_dt):
-            continue
-
-        local_date = activity_dt.astimezone(zone).date().isoformat()
-        matched_raw_by_harness[agent_name].append((session_entry, local_date))
-        clean_session = _normalize_session_entry(agent_name, session_entry)
-        sessions_by_harness[agent_name].append(clean_session)
-        all_scoped_sessions.append(clean_session)
-        day_bucket = daily_totals_by_date.setdefault(local_date, {})
-        day_bucket[agent_name] = (
-            day_bucket.get(agent_name, 0) + clean_session["processedTokens"]
+        sessions.extend(
+            entry
+            for entry in payload.get("session") or []
+            if entry.get("agent") == harness_key
         )
 
-    harness_rows: list[dict[str, Any]] = []
-    for harness_key in selected_harnesses:
-        matched_sessions = sessions_by_harness[harness_key]
-        active_dates = {
-            local_date for _, local_date in matched_raw_by_harness[harness_key]
-        }
-        active_days = len(active_dates)
+        window_tokens, window_model_tokens = _sum_row_tokens(rows)
+        local_tokens: dict[str, int] = {}
+        local_model_tokens: dict[str, dict[str, int]] = {}
+        for local_date, row in _iter_agent_rows(local_usage, harness_key):
+            local_tokens[local_date], by_model = _sum_row_tokens([row])
+            for model_name, tokens in by_model.items():
+                local_model_tokens.setdefault(model_name, {})[local_date] = tokens
 
-        if matched_sessions:
-            fresh_input = sum(item["freshInput"] for item in matched_sessions)
-            cache_write = sum(item["cacheWrite"] for item in matched_sessions)
-            cache_read = sum(item["cacheRead"] for item in matched_sessions)
-            reported_output = sum(item["reportedOutput"] for item in matched_sessions)
-            processed_tokens = sum(item["processedTokens"] for item in matched_sessions)
-            prompt_tokens = fresh_input + cache_write + cache_read
-            cache_pct = (
-                (100.0 * cache_read / prompt_tokens) if prompt_tokens > 0 else None
+        tokens_by_date[harness_key] = _split_by_local_date(
+            window_tokens, local_tokens, start_date=start_date, today=today
+        )
+        for model_name, tokens in window_model_tokens.items():
+            model_dates = _split_by_local_date(
+                tokens,
+                local_model_tokens.get(model_name, {}),
+                start_date=start_date,
+                today=today,
             )
-            gap = processed_tokens - prompt_tokens - reported_output
-            reasoning_gap = gap if gap > 0 else 0
-            api_cost = _sum_numeric(item.get("apiCost") for item in matched_sessions)
-            unpriced = sorted(
-                {
-                    model_name
-                    for item in matched_sessions
-                    for model_name in (item.get("unpricedModels") or [])
-                }
-            )
-        else:
-            fresh_input = None
-            cache_write = None
-            cache_read = None
-            reported_output = None
-            processed_tokens = None
-            prompt_tokens = None
-            cache_pct = None
-            reasoning_gap = None
-            api_cost = None
-            unpriced = []
+            model_days[(harness_key, model_name)] = max(1, len(model_dates))
 
-        processed_values = [item["processedTokens"] for item in matched_sessions]
-        fresh_values = [item["freshInput"] for item in matched_sessions]
-
-        harness_rows.append(
-            {
-                "harness": harness_key,
-                "label": HARNESS_LABELS[harness_key],
-                "activeDays": active_days,
-                "sessionCount": len(matched_sessions),
-                "freshInput": fresh_input,
-                "cacheWrite": cache_write,
-                "cacheRead": cache_read,
-                "promptTokens": prompt_tokens,
-                "reportedOutput": reported_output,
-                "processedTokens": processed_tokens,
-                "reasoningGap": reasoning_gap,
-                "cacheReadPercent": cache_pct,
-                "apiCost": api_cost,
-                "unpricedModels": unpriced,
-                "hasUnpricedModels": bool(unpriced),
-                "medianProcessed": _median(processed_values),
-                "p90Processed": _percentile(processed_values, 0.90),
-                "maxProcessed": max(processed_values) if processed_values else None,
-                "medianFreshInput": _median(fresh_values),
-            }
-        )
-
-    totals = _compute_totals(harness_rows)
-
-    min_start = min(item[0] for item in resolved_ranges.values())
-    max_end = max(item[1] for item in resolved_ranges.values())
-    since_str = min_start.astimezone(zone).date().isoformat()
-    until_str = max_end.astimezone(zone).date().isoformat()
-    dates = _date_range(since_str, until_str)
-
-    daily_series = []
-    for day_date in dates:
-        day_agents = daily_totals_by_date.get(day_date, {})
-        by_harness = {
-            harness_key: day_agents.get(harness_key, 0)
-            for harness_key in selected_harnesses
-        }
-        daily_series.append(
-            {
-                "date": day_date,
-                "partial": bool(partial_date and day_date == partial_date),
-                "total": sum(by_harness.values()),
-                "byHarness": by_harness,
-            }
-        )
-
-    models = _aggregate_models_from_sessions(matched_raw_by_harness)
-    top_sessions = sorted(
-        all_scoped_sessions, key=lambda item: -item["processedTokens"]
-    )[:20]
-    low_cache_candidates = [
-        item
-        for item in all_scoped_sessions
-        if item["promptTokens"] >= low_cache_floor
-        and item["cacheReadPercent"] is not None
-    ]
-    low_cache_sessions = sorted(
-        low_cache_candidates,
-        key=lambda item: (item["cacheReadPercent"], -item["promptTokens"]),
-    )[:20]
-
-    active_days_union = sum(1 for day in daily_series if day["total"] > 0)
-    calendar_days = len(dates)
-    findings = _build_findings(
-        harnesses=harness_rows,
-        models=models,
-        total_sessions=len(all_scoped_sessions),
-        total_processed=totals["processedTokens"],
-        calendar_days=calendar_days,
-        active_days_union=active_days_union,
-        other_agents=[],
+    window = build_window_data(
+        key,
+        label,
+        {
+            "daily": [
+                {"period": period, "agents": agents}
+                for period, agents in sorted(agents_by_period.items())
+            ],
+            "session": sessions,
+        },
+        since=min(start_dates),
+        until=today,
+        partial_date=partial_date,
+        low_cache_floor=low_cache_floor,
+        harnesses=selected_harnesses,
+        tokens_by_date=tokens_by_date,
     )
+    for model in window["models"]:
+        model["activeDays"] = model_days[(model["harness"], model["model"])]
 
     return {
-        "key": key,
-        "label": label,
-        "since": since_str,
-        "until": until_str,
-        "totalCalendarDays": calendar_days,
-        "activeDaysUnion": active_days_union,
-        "totalSessions": len(all_scoped_sessions),
-        "totals": totals,
-        "harnesses": harness_rows,
-        "daily": daily_series,
-        "models": models,
-        "topSessions": top_sessions,
-        "lowCacheSessions": low_cache_sessions,
-        "lowCacheFloor": low_cache_floor,
-        "otherAgents": [],
-        "findings": findings,
-        "windowRanges": window_ranges_meta,
+        **window,
+        "windowRanges": window_ranges,
         "alignmentNote": (
-            "Sessions are attributed to each harness's current quota window by session lastActivity timestamp."
+            "Each harness is measured from its own quota window start. Only usage recorded after "
+            "that moment is counted, so a session resumed after a reset contributes only its new usage."
+        ),
+    }
+
+
+def build_usage_since(
+    ccusage_cmd: list[str],
+) -> Callable[[datetime.datetime], dict[str, Any]]:
+    """Return a cached reader of all local usage recorded from an exact UTC instant on.
+
+    ccusage filters individual log entries, but only by whole days (``--since``). Running it in a
+    fixed-offset timezone whose midnight falls on the requested instant moves that day boundary to
+    the second, while ccusage keeps handling deduplication and pricing. ``--timezone`` takes only
+    IANA names, so the offset is passed as a POSIX ``TZ`` value with ``--timezone local``.
+
+    Args:
+        ccusage_cmd: Working ccusage command prefix.
+
+    Returns:
+        Function from a UTC start (truncated to seconds) to a ``ccusage daily --by-agent`` payload.
+        Its ``daily`` periods are 24-hour spans counted from the start, not calendar days.
+    """
+
+    @functools.cache
+    def usage_since(start: datetime.datetime) -> dict[str, Any]:
+        start = start.astimezone(datetime.timezone.utc).replace(microsecond=0)
+        with tempfile.TemporaryDirectory(prefix="harness-window-") as tmp_dir_name:
+            tmp_dir = pathlib.Path(tmp_dir_name)
+            config_path = tmp_dir / "config.json"
+            config_path.write_text("{}\n", encoding="utf-8")
+            payload, _ = _run_ccusage_daily(
+                ccusage_cmd,
+                config_path,
+                tmp_dir / "usage.json",
+                timezone_name="local",
+                since=start.date().isoformat(),
+                # POSIX offsets count westward: "03:30:00" means local time = UTC - 03:30.
+                # The abbreviation needs at least three characters, or TZ is silently ignored.
+                env_timezone=f"<WIN>{start:%H:%M:%S}",
+            )
+
+        for entry in payload.get("session") or []:
+            last_activity = _parse_iso_utc(
+                (entry.get("metadata") or {}).get("lastActivity")
+            )
+            if last_activity is not None and last_activity < start:
+                raise RuntimeError(
+                    f"ccusage returned usage from {last_activity.isoformat()}, before the requested "
+                    f"start {start.isoformat()}; it probably ignored the TZ offset."
+                )
+
+        return payload
+
+    return usage_since
+
+
+def measure_usage(
+    payload: dict[str, Any],
+    harness: str,
+    model_families: list[str],
+) -> dict[str, Any]:
+    """Sum one harness's API-equivalent cost over the models that share a quota.
+
+    Args:
+        payload: ``ccusage daily --by-agent`` payload limited to the quota window.
+        harness: Harness identifier or alias.
+        model_families: Lowercase model-name fragments covered by the quota; empty means all models.
+
+    Returns:
+        ``apiCost`` (``None`` without usage), ``sessionCount`` and ``unpricedModels``.
+    """
+    harness_key = _HARNESS_ALIASES.get(harness, harness)
+
+    def _covered(row: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            breakdown
+            for breakdown in row.get("modelBreakdowns") or []
+            if not model_families
+            or any(
+                family in breakdown["modelName"].lower() for family in model_families
+            )
+        ]
+
+    breakdowns = [
+        breakdown
+        for _, row in _iter_agent_rows(payload, harness_key)
+        for breakdown in _covered(row)
+    ]
+    return {
+        "apiCost": _sum_numeric(breakdown.get("cost") for breakdown in breakdowns),
+        "sessionCount": sum(
+            1
+            for entry in payload.get("session") or []
+            if entry.get("agent") == harness_key and _covered(entry)
+        ),
+        "unpricedModels": sorted(
+            {
+                breakdown["modelName"]
+                for breakdown in breakdowns
+                if breakdown.get("missingPricing")
+            }
         ),
     }
 
@@ -849,9 +835,11 @@ def fetch_ccusage_snapshots(
                 only_default=only_default,
             )
             claude_active_block = None
+            usage_since = None  # saved day totals cannot be cut at an exact instant
         else:
             resolved_cmd = resolve_ccusage_command(ccusage_cmd)
             ccusage_version = _read_ccusage_version(resolved_cmd)
+            usage_since = build_usage_since(resolved_cmd)
             config_path = tmp_dir / "config.json"
             config_path.write_text("{}\n", encoding="utf-8")
             mode, raw_windows, debug_warnings, claude_active_block = (
@@ -898,6 +886,7 @@ def fetch_ccusage_snapshots(
         "partialDate": partial_date,
         "nowUtc": now_utc.isoformat(),
         "harnesses": selected_harnesses,
+        "usageSince": usage_since,
     }
 
 
@@ -987,11 +976,13 @@ def build_report_data_from_snapshots(
             )
 
         quota_source = raw_windows.get("30d") or raw_windows.get("7d")
-        if quota_source and len(raw_windows) > 1:
+        usage_since = snapshots["usageSince"]
+        if quota_source and len(raw_windows) > 1 and usage_since is not None:
             session_win = build_quota_window_data(
                 "session",
                 "Session (5h)",
                 quota_source["payload"],
+                usage_since=usage_since,
                 quota_windows=merged_quota,
                 window_kind="session",
                 fallback_hours=5.0,
@@ -1005,6 +996,7 @@ def build_report_data_from_snapshots(
                 "week",
                 "Week (7d)",
                 quota_source["payload"],
+                usage_since=usage_since,
                 quota_windows=merged_quota,
                 window_kind="week",
                 fallback_hours=7.0 * 24.0,
@@ -1328,6 +1320,87 @@ def _normalize_quota_windows(
     return normalized
 
 
+def _resolve_quota_range(
+    window: dict[str, str] | None,
+    *,
+    fallback_hours: float,
+    now_utc: datetime.datetime,
+) -> tuple[datetime.datetime, datetime.datetime, str]:
+    start = _parse_iso_utc((window or {}).get("start"))
+    end = _parse_iso_utc((window or {}).get("end"))
+    if window and start and end:
+        return start, end, window.get("source") or "quota reset"
+
+    source = (
+        f"rolling {int(fallback_hours)}h"
+        if fallback_hours < 24
+        else f"rolling {int(fallback_hours // 24)}d"
+    )
+    return now_utc - datetime.timedelta(hours=fallback_hours), now_utc, source
+
+
+def _format_range(start: datetime.datetime, end: datetime.datetime) -> str:
+    end_format = "%H:%M" if start.date() == end.date() else "%b %d %H:%M"
+    return f"{start:%b %d %H:%M}–{end.strftime(end_format)}"
+
+
+def _iter_agent_rows(
+    payload: dict[str, Any], harness_key: str
+) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (day["period"], row)
+        for day in payload.get("daily") or []
+        for row in day.get("agents") or []
+        if row["agent"] == harness_key
+    ]
+
+
+def _sum_row_tokens(rows: list[dict[str, Any]]) -> tuple[int, dict[str, int]]:
+    by_model: dict[str, int] = {}
+    for row in rows:
+        for breakdown in row.get("modelBreakdowns") or []:
+            by_model[breakdown["modelName"]] = by_model.get(
+                breakdown["modelName"], 0
+            ) + sum(
+                breakdown[field]
+                for field in (
+                    "inputTokens",
+                    "cacheCreationTokens",
+                    "cacheReadTokens",
+                    "outputTokens",
+                )
+            )
+
+    return sum(row["totalTokens"] for row in rows), by_model
+
+
+def _split_by_local_date(
+    window_tokens: int,
+    local_tokens: dict[str, int],
+    *,
+    start_date: str,
+    today: str,
+) -> dict[str, int]:
+    """Split a window total into local days; the start day gets what the later, full days leave."""
+    by_date = {
+        local_date: tokens
+        for local_date, tokens in local_tokens.items()
+        if local_date > start_date and tokens > 0
+    }
+    start_day_tokens = min(
+        window_tokens - sum(by_date.values()), local_tokens.get(start_date, 0)
+    )
+    if start_day_tokens > 0:
+        by_date[start_date] = start_day_tokens
+
+    # A live session may have written more since the day totals were captured.
+    newer_tokens = window_tokens - sum(by_date.values())
+    if newer_tokens > 0:
+        by_date[today] = by_date.get(today, 0) + newer_tokens
+
+    return by_date
+
+
 def _normalize_session_entry(
     agent_name: str, session_entry: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1429,6 +1502,7 @@ def _run_ccusage_daily(
     since: str | None = None,
     until: str | None = None,
     debug: bool = False,
+    env_timezone: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     cmd = [
         *ccusage_cmd,
@@ -1451,6 +1525,9 @@ def _run_ccusage_daily(
         cmd.append("--debug")
 
     env = dict(os.environ, CCUSAGE_TELEMETRY_DISABLED="1")
+    if env_timezone:
+        env["TZ"] = env_timezone
+
     result = subprocess.run(cmd, capture_output=True, text=True, env=env, check=True)
     out_json.write_text(result.stdout, encoding="utf-8")
     return json.loads(result.stdout), _sanitize_stderr(result.stderr)
@@ -1756,20 +1833,6 @@ def _aggregate_models_from_daily(
         for harness_key, agent_entry in day_agents.items():
             for breakdown in agent_entry.get("modelBreakdowns") or []:
                 _accumulate_model_breakdown(model_agg, harness_key, day_date, breakdown)
-
-    return _finalize_models(model_agg)
-
-
-def _aggregate_models_from_sessions(
-    matched_raw_by_harness: dict[str, list[tuple[dict[str, Any], str]]],
-) -> list[dict[str, Any]]:
-    model_agg: dict[tuple[str, str], dict[str, Any]] = {}
-    for harness_key, entries in matched_raw_by_harness.items():
-        for session_entry, local_date in entries:
-            for breakdown in session_entry.get("modelBreakdowns") or []:
-                _accumulate_model_breakdown(
-                    model_agg, harness_key, local_date, breakdown
-                )
 
     return _finalize_models(model_agg)
 

@@ -65,19 +65,21 @@ function effCost(harnessKey, kind) {
   const eff = D.effectiveness;
   if (!eff || eff.skipped || eff.error || !eff.windows || !eff.windows[kind]) return null;
   const effKey = harnessKey === 'agy' ? 'antigravity' : harnessKey;
-  const row = (eff.windows[kind].harnesses || []).find(x => x.harness === effKey);
-  if (!row) return null;
-  if (row.sessionCount === 0 || row.activeDays === 0) return { text: '$0.00', title: 'No local sessions on this machine in this window (quota % above is account-wide)' };
-  if (row.apiCost == null) return null;
-  const v = row.apiCost;
-  const suffix = row.hasUnpricedModels ? '*' : '';
+  return localCost((eff.windows[kind].harnesses || []).find(x => x.harness === effKey));
+}
+
+function localCost(usage) {
+  if (!usage) return null;
+  if (usage.sessionCount === 0) return { text: '$0.00', title: 'No local sessions on this machine in this window (quota % above is account-wide)' };
+  if (usage.apiCost == null) return null;
+  const v = usage.apiCost;
+  const unpriced = usage.unpricedModels || [];
+  const suffix = unpriced.length ? '*' : '';
   const str = (v > 0 && v < 0.005)
     ? '<$0.01' + suffix
     : '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + suffix;
-  const title = row.hasUnpricedModels
-    ? `Local sessions on this machine only (${row.sessionCount} session(s); quota % above is account-wide; lower bound excludes unpriced: ${(row.unpricedModels || []).join(', ')})`
-    : `Local sessions on this machine only (${row.sessionCount} session(s)); quota % above is account-wide`;
-  return { text: str, title };
+  const note = `Usage since this window started, from local sessions on this machine only (${usage.sessionCount} session(s)); quota % above is account-wide`;
+  return { text: str, title: unpriced.length ? `${note}; lower bound, excludes unpriced: ${unpriced.join(', ')}` : note };
 }
 
 function usageBlock(h) {
@@ -93,7 +95,7 @@ function usageBlock(h) {
     ${(u.resets || []).map(r => `<div class="kv">${esc(r.title)} · expires ${esc(r.expires)}</div>`).join('')}</div>` : '';
   const rows = (u.rows || []).map(r => {
     const level = r.used >= 90 ? 'bad' : r.used >= 70 ? 'warn' : 'ok';
-    const costObj = r.window_kind === 'session' ? sessCost : (r.window_kind === 'week' ? weekCost : null);
+    const costObj = localCost(r.local_usage);
     const costLine = costObj ? `<div class="kv" title="${esc(costObj.title)}">local usage equivalent to ${esc(costObj.text)} API</div>` : '';
     const resetLine = r.resets ? `<div class="kv">resets ${esc(r.resets)}</div>` : '';
     return `<div class="urow"><div class="ulabel"><span>${esc(r.label)}</span><b>${r.used}%</b></div>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import json
 import pathlib
@@ -400,7 +401,7 @@ def test_cli_from_dir_multiwindow_and_comparison(tmp_path: pathlib.Path) -> None
     )
     assert rc == 0
     html_multi = out_multi.read_text(encoding="utf-8")
-    assert '"windowOrder":["session","week","7d","30d","all"]' in html_multi
+    assert '"windowOrder":["7d","30d","all"]' in html_multi
     assert '"defaultWindowKey":"7d"' in html_multi
 
     cmp_dir = tmp_path / "cmp"
@@ -514,8 +515,6 @@ def test_overview_integration_order_agy_limits_and_tasks(
         "Other Group: weekly",
     ]
 
-    import datetime
-
     ref_dec = datetime.datetime(2026, 12, 10, 7, 30, tzinfo=datetime.timezone.utc)
     dt1 = overview.parse_claude_reset("Dec 10 at 3pm (Asia/Baku)", now=ref_dec)
     assert dt1 == datetime.datetime(2026, 12, 10, 11, 0, tzinfo=datetime.timezone.utc)
@@ -563,7 +562,8 @@ def test_overview_integration_order_agy_limits_and_tasks(
                     ]
                 },
             },
-        ]
+        ],
+        now=ref_dec,
     )
     assert quota_windows["claude"]["session"]["start"] == "2026-12-10T06:00:00+00:00"
     assert quota_windows["claude"]["week"]["end"] == "2026-12-11T02:00:00+00:00"
@@ -582,37 +582,9 @@ def test_overview_integration_order_agy_limits_and_tasks(
     eff = overview.collect_effectiveness(
         from_dir=src_dir,
         harnesses=["claude", "codex", "agy"],
-        quota_windows={
-            "claude": {
-                "session": {
-                    "start": "2026-12-10T06:00:00+00:00",
-                    "end": "2026-12-10T11:00:00+00:00",
-                },
-                "week": {
-                    "start": "2026-12-04T02:00:00+00:00",
-                    "end": "2026-12-11T02:00:00+00:00",
-                },
-            },
-            "codex": {
-                "session": {
-                    "start": "2026-12-10T08:30:00+00:00",
-                    "end": "2026-12-10T13:30:00+00:00",
-                },
-            },
-        },
     )
     assert eff["harnessOrder"] == ["claude", "codex", "antigravity"]
-    assert eff["windowOrder"] == ["session", "week", "7d", "30d"]
-    sess_by_h = {row["harness"]: row for row in eff["windows"]["session"]["harnesses"]}
-    # Claude's session was on Dec 09 so it is excluded from Dec 10 06:00..11:00 session window
-    assert sess_by_h["claude"]["sessionCount"] == 0
-    assert sess_by_h["claude"]["apiCost"] is None
-    # Codex has 09:15 inside 08:30..13:30, while 08:05 is excluded
-    assert sess_by_h["codex"]["sessionCount"] == 1
-    assert sess_by_h["codex"]["apiCost"] == pytest.approx(0.40)
-    week_by_h = {row["harness"]: row for row in eff["windows"]["week"]["harnesses"]}
-    assert week_by_h["claude"]["sessionCount"] == 1
-    assert week_by_h["claude"]["apiCost"] == pytest.approx(1.25)
+    assert eff["windowOrder"] == ["7d", "30d"]
 
     err_eff = overview.collect_effectiveness(from_dir=tmp_path / "missing")
     assert "error" in err_eff
@@ -633,3 +605,321 @@ def test_overview_integration_order_agy_limits_and_tasks(
         item for item in tasks_doc["inputs"] if item["id"] == "overviewHarnesses"
     )
     assert harnesses_input["default"] == "claude,codex,agy,opencode"
+
+
+_UTC = datetime.timezone.utc
+
+
+def _agent_row(
+    agent: str, models: dict[str, tuple[int, float]], **extra: Any
+) -> dict[str, Any]:
+    """Build a ccusage-shaped row whose tokens are all cache reads, from ``{model: (tokens, cost)}``."""
+    tokens = sum(count for count, _ in models.values())
+    return {
+        "agent": agent,
+        "inputTokens": 0,
+        "cacheCreationTokens": 0,
+        "cacheReadTokens": tokens,
+        "outputTokens": 0,
+        "totalTokens": tokens,
+        "totalCost": sum(cost for _, cost in models.values()),
+        "modelsUsed": list(models),
+        "modelBreakdowns": [
+            {
+                "modelName": name,
+                "inputTokens": 0,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": count,
+                "outputTokens": 0,
+                "cost": cost,
+            }
+            for name, (count, cost) in models.items()
+        ],
+        **extra,
+    }
+
+
+def _snapshots(
+    module: Any,
+    *,
+    local_daily: list[dict[str, Any]],
+    usage_since: Any,
+    now: str,
+    harnesses: list[str],
+) -> dict[str, Any]:
+    payload = {"daily": local_daily, "session": []}
+    today = now[:10]
+    return {
+        "mode": "multi",
+        "rawWindows": {
+            key: {
+                "key": key,
+                "label": key,
+                "payload": payload,
+                "since": "2026-12-05",
+                "until": today,
+                "floor": 50_000,
+            }
+            for key in ("7d", "30d")
+        },
+        "ccusageVersion": "test",
+        "debugWarnings": [],
+        "claudeActiveBlock": None,
+        "timezoneName": "Asia/Baku",
+        "tzDisplay": "Asia/Baku",
+        "capturedAt": now,
+        "partialDate": today,
+        "nowUtc": now,
+        "harnesses": harnesses,
+        "usageSince": usage_since,
+    }
+
+
+def _claude_log_line(
+    session_id: str, timestamp: str, message_id: str, output_tokens: int
+) -> str:
+    return json.dumps(
+        {
+            "type": "assistant",
+            "sessionId": session_id,
+            "timestamp": timestamp,
+            "requestId": f"req_{message_id}",
+            "version": "2.1.0",
+            "cwd": "/tmp/project",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [],
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": output_tokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                },
+            },
+        }
+    )
+
+
+def test_usage_since_splits_a_resumed_session_at_the_exact_window_start(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs the real ccusage: a session resumed after a reset must not bring its earlier cost along."""
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    for variable in (
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "OPENCODE_DATA_DIR",
+        "ANTIGRAVITY_DATA_DIR",
+        "GEMINI_DATA_DIR",
+    ):
+        root = tmp_path / variable.lower()
+        root.mkdir()
+        monkeypatch.setenv(variable, str(root))
+
+    session_id = "9fdb84bc-72aa-4d91-9b2a-112233445566"
+    project = tmp_path / "claude_config_dir" / "projects" / "-tmp-project"
+    project.mkdir(parents=True)
+    (project / f"{session_id}.jsonl").write_text(
+        "\n".join(
+            [
+                _claude_log_line(session_id, "2026-12-10T10:00:00.000Z", "old", 5_000),
+                _claude_log_line(session_id, "2026-12-11T05:44:19.999Z", "edge", 300),
+                _claude_log_line(session_id, "2026-12-11T05:44:20.000Z", "first", 20),
+                _claude_log_line(session_id, "2026-12-11T21:00:00.000Z", "later", 1),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    usage_since = module.build_usage_since(module.resolve_ccusage_command())
+    payload = usage_since(datetime.datetime(2026, 12, 11, 5, 44, 20, tzinfo=_UTC))
+
+    sessions = [row for row in payload["session"] if row["agent"] == "claude"]
+    assert [row["outputTokens"] for row in sessions] == [21]
+    daily = [row for day in payload["daily"] for row in day["agents"]]
+    assert sum(row["outputTokens"] for row in daily) == 21
+
+
+def test_usage_since_rejects_a_payload_that_ignored_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    stale = _agent_row(
+        "claude",
+        {"claude-opus-5-5": (10, 1.0)},
+        period="a",
+        metadata={"lastActivity": "2026-12-10T23:00:00.000Z"},
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_ccusage_daily",
+        lambda *args, **kwargs: ({"daily": [], "session": [stale]}, []),
+    )
+
+    usage_since = module.build_usage_since(["ccusage"])
+
+    with pytest.raises(RuntimeError, match="before the requested start"):
+        usage_since(datetime.datetime(2026, 12, 11, 2, 0, tzinfo=_UTC))
+
+
+def test_quota_windows_count_only_usage_since_each_harness_start() -> None:
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    opus = "claude-opus-5-5"
+    sol = "gpt-6.2-sol"
+    starts = {
+        "claude": "2026-12-11T02:00:00+00:00",
+        "codex": "2026-12-09T09:29:59+00:00",
+    }
+    requested: list[str] = []
+
+    def usage_since(start: datetime.datetime) -> dict[str, Any]:
+        requested.append(start.isoformat())
+        claude = _agent_row("claude", {opus: (210, 21.0)})
+        codex = _agent_row("codex", {sol: (70, 7.0)})
+        return {
+            "daily": [{"period": start.date().isoformat(), "agents": [claude, codex]}],
+            "session": [
+                {**claude, "period": "s1", "metadata": {}},
+                {**codex, "period": "s2", "metadata": {}},
+            ],
+        }
+
+    # Local calendar days: Codex used 100 tokens on the 9th, 30 of them after its window start.
+    local_daily = [
+        {"period": "2026-12-09", "agents": [_agent_row("codex", {sol: (100, 10.0)})]},
+        {"period": "2026-12-10", "agents": [_agent_row("claude", {opus: (900, 90.0)})]},
+        {
+            "period": "2026-12-11",
+            "agents": [
+                _agent_row("claude", {opus: (205, 20.5)}),
+                _agent_row("codex", {sol: (40, 4.0)}),
+            ],
+        },
+    ]
+    report = module.build_report_data_from_snapshots(
+        _snapshots(
+            module,
+            local_daily=local_daily,
+            usage_since=usage_since,
+            now="2026-12-11T08:00:00+00:00",
+            harnesses=["claude", "codex"],
+        ),
+        quota_windows={
+            harness: {
+                kind: {
+                    "start": start,
+                    "end": "2026-12-18T02:00:00+00:00",
+                    "source": "x",
+                }
+                for kind in ("session", "week")
+            }
+            for harness, start in starts.items()
+        },
+    )
+
+    week = report["windows"]["week"]
+    by_harness = {row["harness"]: row for row in week["harnesses"]}
+    assert by_harness["claude"]["apiCost"] == pytest.approx(21.0)
+    assert by_harness["codex"]["apiCost"] == pytest.approx(7.0)
+    assert set(requested) == set(starts.values())
+
+    # Days are local calendar days, and a window ends today, not at its future reset.
+    assert (week["since"], week["until"]) == ("2026-12-09", "2026-12-11")
+    assert [(day["date"], day["byHarness"]) for day in week["daily"]] == [
+        ("2026-12-09", {"claude": 0, "codex": 30}),
+        ("2026-12-10", {"claude": 0, "codex": 0}),
+        ("2026-12-11", {"claude": 210, "codex": 40}),
+    ]
+    assert by_harness["claude"]["activeDays"] == 1
+    assert by_harness["codex"]["activeDays"] == 2
+    model_days = {row["model"]: row["activeDays"] for row in week["models"]}
+    assert model_days == {opus: 1, sol: 2}
+
+
+def test_quota_rows_measure_their_own_window_and_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(_OVERVIEW_SCRIPT.parent))
+    overview = _load_module(_OVERVIEW_SCRIPT, "harness_overview")
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    costs = {  # window start -> (Gemini cost, Claude cost)
+        "2026-12-07T17:20:28+00:00": (24.0, 2.0),
+        "2026-12-10T12:43:28+00:00": (5.0, 1.0),
+    }
+
+    def usage_since(start: datetime.datetime) -> dict[str, Any]:
+        gemini, claude = costs[start.isoformat()]
+        row = _agent_row(
+            "antigravity",
+            {"gemini-4-neon": (10, gemini), "claude-opus-5-5-medium": (10, claude)},
+        )
+        return {
+            "daily": [{"period": "2026-12-10", "agents": [row]}],
+            "session": [{**row, "period": "s", "metadata": {}}],
+        }
+
+    def row(label: str, kind: str, resets_at: str) -> dict[str, Any]:
+        return {"label": label, "window_kind": kind, "resets_at": resets_at}
+
+    rows = [
+        row("Gemini Models: weekly", "week", "2026-12-14T17:20:28+00:00"),
+        row("Claude and GPT models: weekly", "week", "2026-12-17T12:43:28+00:00"),
+        row("Mystery models: weekly", "week", "2026-12-17T12:43:28+00:00"),
+    ]
+    overview.attach_local_usage(
+        [{"key": "agy", "usage": {"rows": rows}}],
+        {"module": module, "snapshots": {"usageSince": usage_since}},
+        now=datetime.datetime(2026, 12, 11, 8, 0, tzinfo=_UTC),
+    )
+
+    assert rows[0]["local_usage"]["apiCost"] == pytest.approx(24.0)
+    assert rows[1]["local_usage"]["apiCost"] == pytest.approx(1.0)
+    # An unrecognized scope gets no cost rather than a misleading whole-harness one.
+    assert "local_usage" not in rows[2]
+
+
+@pytest.mark.parametrize(
+    ("label", "families"),
+    [
+        ("Session", []),
+        ("Week (all models)", []),
+        ("Week (Sonnet only)", ["sonnet"]),
+        ("5-hour window", []),
+        ("Claude and GPT models: weekly", ["claude", "gpt"]),
+        ("Week (Something new)", None),
+    ],
+)
+def test_quota_model_families(
+    label: str, families: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(_OVERVIEW_SCRIPT.parent))
+    overview = _load_module(_OVERVIEW_SCRIPT, "harness_overview")
+    assert overview.quota_model_families(label) == families
+
+
+def test_expired_quota_window_rolls_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(_OVERVIEW_SCRIPT.parent))
+    overview = _load_module(_OVERVIEW_SCRIPT, "harness_overview")
+    windows = overview.extract_quota_windows(
+        [
+            {
+                "key": "codex",
+                "usage": {
+                    "rows": [
+                        {
+                            "label": "5-hour window",
+                            "window_kind": "session",
+                            "resets_at": "2026-12-11T07:00:00+00:00",
+                        }
+                    ]
+                },
+            }
+        ],
+        now=datetime.datetime(2026, 12, 11, 8, 0, tzinfo=_UTC),
+    )
+    assert windows["codex"]["session"]["start"] == "2026-12-11T07:00:00+00:00"
+    assert windows["codex"]["session"]["end"] == "2026-12-11T12:00:00+00:00"

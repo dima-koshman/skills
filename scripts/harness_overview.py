@@ -2037,8 +2037,40 @@ def parse_claude_reset(
     return candidate.astimezone(timezone.utc)
 
 
+def quota_range(
+    row: dict, now: datetime | None = None
+) -> tuple[datetime, datetime] | None:
+    """Return the UTC start and end of a usage row's quota window, or None if it has no reset time."""
+    reset_dt = parse_reset_dt(row.get("resets_at"))
+    durations = {"session": timedelta(hours=5), "week": timedelta(days=7)}
+    duration = durations.get(row.get("window_kind"))
+    if reset_dt is None or duration is None:
+        return None
+
+    if reset_dt <= (now or datetime.now(timezone.utc)):
+        # Already reset: usage from here on belongs to the next window.
+        return reset_dt, reset_dt + duration
+
+    return reset_dt - duration, reset_dt
+
+
+def quota_model_families(label: str) -> list[str] | None:
+    """Return the model families a usage row's label limits it to.
+
+    An empty list means all models. None means the label names a scope that is not recognized.
+    """
+    group, separator, _ = label.partition(": ")
+    qualifier = re.search(r"\(([^)]*)\)", label)
+    scope = (group if separator else qualifier[1] if qualifier else "").lower()
+    if scope in ("", "all models"):
+        return []
+
+    known = ("gemini", "claude", "gpt", "fable", "opus", "sonnet", "haiku")
+    return [family for family in known if family in scope] or None
+
+
 def extract_quota_windows(
-    harnesses: list[dict],
+    harnesses: list[dict], now: datetime | None = None
 ) -> dict[str, dict[str, dict[str, str]]]:
     """Derive per-harness session (5h) and week (7d) UTC ranges from live usage rows."""
     out: dict[str, dict[str, dict[str, str]]] = {}
@@ -2051,29 +2083,46 @@ def extract_quota_windows(
         rows = (h.get("usage") or {}).get("rows") or []
         win_map: dict[str, dict[str, str]] = {}
         for row in rows:
-            kind = row.get("window_kind")
-            if kind not in ("session", "week"):
+            window = quota_range(row, now)
+            if window is None:
                 continue
 
-            reset_dt = parse_reset_dt(row.get("resets_at"))
-            if reset_dt is None:
-                continue
-
-            is_all_models = "all models" in str(row.get("label", "")).lower()
+            kind, label = row["window_kind"], str(row.get("label", ""))
+            is_all_models = "all models" in label.lower()
             if kind in win_map and not (kind == "week" and is_all_models):
                 continue
 
-            duration = timedelta(hours=5) if kind == "session" else timedelta(days=7)
+            start, end = window
             win_map[kind] = {
-                "start": (reset_dt - duration).isoformat(),
-                "end": reset_dt.isoformat(),
-                "source": f"{key} quota reset",
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "source": f"{label} reset" if ": " in label else f"{key} quota reset",
             }
 
         if win_map:
             out[eff_key] = win_map
 
     return out
+
+
+def attach_local_usage(
+    harnesses: list[dict], bundle: dict, now: datetime | None = None
+) -> None:
+    """Add ``local_usage`` to each quota row: local cost in that row's own window, for its own models."""
+    usage_since = (bundle.get("snapshots") or {}).get("usageSince")
+    if usage_since is None:
+        return
+
+    for h in harnesses:
+        for row in (h.get("usage") or {}).get("rows") or []:
+            window = quota_range(row, now)
+            families = quota_model_families(str(row.get("label", "")))
+            if window is None or families is None:
+                continue
+
+            row["local_usage"] = bundle["module"].measure_usage(
+                usage_since(window[0]), h["key"], families
+            )
 
 
 def _load_effectiveness_module():
@@ -2270,10 +2319,15 @@ def main() -> None:
         if eff_future is None:
             effectiveness = {"skipped": True}
         else:
-            quota_windows = extract_quota_windows(harnesses)
+            bundle = eff_future.result()
             effectiveness = _build_effectiveness_from_snapshots(
-                eff_future.result(), quota_windows=quota_windows
+                bundle, quota_windows=extract_quota_windows(harnesses)
             )
+            if "error" not in effectiveness:
+                try:
+                    attach_local_usage(harnesses, bundle)
+                except Exception as exc:  # noqa: BLE001  # the overview is still useful without row costs
+                    print(f"quota row costs incomplete: {exc}")
         print(f"Effectiveness  {_format_effectiveness_summary(effectiveness)}")
     PROBE_POOL.shutdown(wait=False, cancel_futures=True)
 

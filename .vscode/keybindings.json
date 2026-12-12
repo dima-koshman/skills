@@ -1,0 +1,73 @@
+// Place your key bindings in this file to override the defaults
+[
+    {
+        "key": "cmd+enter",
+        "command": "-notebook.cell.insertCodeCellBelow",
+        "when": "notebookCellListFocused && !inputFocus && notebookChatOuterFocusPosition == ''"
+    },
+    {
+        "key": "shift+enter",
+        "command": "notebook.cell.executeAndSelectBelow",
+        "when": "notebookCellListFocused && !interactiveEditorFocused && notebookCellType == 'code' || editorTextFocus && inputFocus && notebookEditorFocused && !interactiveEditorFocused"
+    },
+    {
+        "key": "shift+enter",
+        "command": "-notebook.cell.executeAndSelectBelow",
+        "when": "notebookCellListFocused && !interactiveEditorFocused && notebookCellType == 'code' || editorTextFocus && inputFocus && notebookEditorFocused && !interactiveEditorFocused"
+    },
+    {
+        "key": "cmd+enter",
+        "command": "notebook.cell.executeAndFocusContainer",
+        "when": "notebookCellListFocused || editorTextFocus && inputFocus && notebookEditorFocused"
+    },
+    {
+        "key": "ctrl+enter",
+        "command": "-notebook.cell.executeAndFocusContainer",
+        "when": "notebookCellListFocused || editorTextFocus && inputFocus && notebookEditorFocused"
+    },
+    // shift+enter in the terminal inserts a newline in CLI agents (Claude Code, etc.) instead of
+    // submitting. A terminal sends the same \r for Enter and Shift+Enter, so the CLI can't tell
+    // them apart; this sends ESC + CR (what Option+Enter produces), which CLI agents treat as a
+    // newline. Same rule as Claude Code's /terminal-setup installs. Terminal-only: no effect in
+    // editors, notebooks or the Claude panel.
+    {
+        "key": "shift+enter",
+        "command": "workbench.action.terminal.sendSequence",
+        "args": {
+            "text": "\u001b\r"
+        },
+        "when": "terminalFocus"
+    },
+    {
+        "key": "cmd+m",
+        "command": "editor.action.triggerSuggest",
+        "when": "editorHasCompletionItemProvider && textInputFocus && !editorReadonly && !suggestWidgetVisible"
+    },
+    {
+        "key": "cmd+i",
+        "command": "-editor.action.triggerSuggest",
+        "when": "editorHasCompletionItemProvider && textInputFocus && !editorReadonly && !suggestWidgetVisible"
+    },
+    // Add a file selection to an agent. Leave Option available for typing otherwise.
+    {
+        "key": "alt+c",
+        "command": "claude-vscode.insertAtMention",
+        "args": "mentionKey",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+    },
+    {
+        "key": "alt+x",
+        "command": "chatgpt.addToThread",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+    },
+    {
+        "key": "alt+a",
+        "command": "antigravity.insertSnippet",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+    },
+    {
+        "key": "alt+o",
+        "command": "opencode.addFilepathToTerminal",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+    }
+]

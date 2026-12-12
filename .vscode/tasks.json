@@ -305,9 +305,33 @@
             "command": "python3 \"$HOME/Projects/dima/scripts/global_instructions.py\" remove --instructions-file \"${input:instructionsFile}\" --harness ${input:harness}"
         },
         {
+            "label": "VS Code: Show keyboard shortcuts",
+            "detail": "Print agent shortcuts, terminal and notebook controls, and how to find other bindings.",
+            "type": "process",
+            "command": "/usr/bin/printf",
+            "args": [
+                "%s\\n",
+                "Add selected code to chat    (⌥ Option, ⌘ Command, ⇧ Shift)",
+                "  ⌥C    Claude Code     Insert an @-mention",
+                "  ⌥X    Codex           Add the selection to the current chat",
+                "  ⌥A    Antigravity     Add a snippet to chat",
+                "  ⌥O    OpenCode        Insert a file and line reference",
+                "        OpenCode needs the active terminal named opencode and a workspace file.",
+                "",
+                "Other shortcuts",
+                "  ⇧Enter     Insert a newline in a terminal agent",
+                "  ⇧Enter     Run a notebook cell and select the next one",
+                "  ⌘Enter     Run a notebook cell in place",
+                "  ⌘M         Show editor suggestions",
+                "  ⌘K ⌘S      Open Keyboard Shortcuts",
+                "  ⇧⌘P        Open the Command Palette → Tasks: Run Task → Show keyboard shortcuts"
+            ],
+            "presentation": { "echo": false, "panel": "dedicated", "clear": true }
+        },
+        {
             "label": "Sync: VSCode settings and tasks to Code User",
-            "detail": "Overwrite VS Code User settings.json and tasks.json with workspace .vscode config. Shows a diff unless you type 'yes'.",
-            "command": "bash \"${workspaceFolder}/scripts/sync_files.sh\" --confirm=${input:syncConfirm} \"${workspaceFolder}/.vscode/settings.json\" \"$HOME/Library/Application Support/Code/User/settings.json\" \"${workspaceFolder}/.vscode/tasks.json\" \"$HOME/Library/Application Support/Code/User/tasks.json\""
+            "detail": "Overwrite VS Code User settings.json, tasks.json and keybindings.json with the copies in .vscode. Shows a diff unless you type 'yes'.",
+            "command": "bash \"${workspaceFolder}/scripts/sync_files.sh\" --confirm=${input:syncConfirm} \"${workspaceFolder}/.vscode/settings.json\" \"$HOME/Library/Application Support/Code/User/settings.json\" \"${workspaceFolder}/.vscode/tasks.json\" \"$HOME/Library/Application Support/Code/User/tasks.json\" \"${workspaceFolder}/.vscode/keybindings.json\" \"$HOME/Library/Application Support/Code/User/keybindings.json\""
         },
         {
             "label": "OpenCode: list running processes",

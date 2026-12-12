@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import importlib.util
 import json
 import pathlib
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 import pytest
@@ -600,9 +602,15 @@ def test_overview_integration_order_agy_limits_and_tasks(
         for task in tasks_doc["tasks"]
         if task["label"] == "Harnesses: build overview and open"
     )
-    assert '--harnesses "${input:overviewHarnesses}"' in overview_task["command"]
+    limits_task = next(
+        task
+        for task in tasks_doc["tasks"]
+        if task["label"] == "Harnesses: show usage limits"
+    )
+    for task in (overview_task, limits_task):
+        assert '--harnesses "${input:harnesses}"' in task["command"]
     harnesses_input = next(
-        item for item in tasks_doc["inputs"] if item["id"] == "overviewHarnesses"
+        item for item in tasks_doc["inputs"] if item["id"] == "harnesses"
     )
     assert harnesses_input["default"] == "claude,codex,agy,opencode"
 
@@ -838,6 +846,86 @@ def test_quota_windows_count_only_usage_since_each_harness_start() -> None:
     assert by_harness["codex"]["activeDays"] == 2
     model_days = {row["model"]: row["activeDays"] for row in week["models"]}
     assert model_days == {opus: 1, sol: 2}
+
+
+def _concurrent_usage_since(parties: int) -> Any:
+    """A cached usage reader whose first ``parties`` distinct calls only return once all of them are running."""
+    barrier = threading.Barrier(parties, timeout=5)
+
+    @functools.cache
+    def usage_since(start: datetime.datetime) -> dict[str, Any]:
+        barrier.wait()
+        return {"daily": [], "session": []}
+
+    return usage_since
+
+
+def test_quota_windows_read_their_starts_concurrently() -> None:
+    """Every distinct window start is a full ccusage run, so the runs must not wait for one another."""
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    starts = {  # harness -> (session start, week start)
+        "claude": ("2026-12-11T04:00:00+00:00", "2026-12-06T02:00:00+00:00"),
+        "codex": ("2026-12-11T05:00:00+00:00", "2026-12-09T09:29:59+00:00"),
+    }
+
+    report = module.build_report_data_from_snapshots(
+        _snapshots(
+            module,
+            local_daily=[],
+            usage_since=_concurrent_usage_since(4),
+            now="2026-12-11T08:00:00+00:00",
+            harnesses=["claude", "codex"],
+        ),
+        quota_windows={
+            harness: {
+                "session": {"start": session, "end": "2026-12-11T10:00:00+00:00"},
+                "week": {"start": week, "end": "2026-12-13T02:00:00+00:00"},
+            }
+            for harness, (session, week) in starts.items()
+        },
+    )
+
+    assert {"session", "week"} <= set(report["windows"])
+
+
+def test_extra_starts_are_read_with_the_quota_windows() -> None:
+    """Starts the caller will need later (the overview's per-row windows) join the same parallel batch."""
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    window = {"start": "2026-12-11T04:00:00+00:00", "end": "2026-12-11T09:00:00+00:00"}
+    week = {"start": "2026-12-06T02:00:00+00:00", "end": "2026-12-13T02:00:00+00:00"}
+    extra = datetime.datetime(2026, 12, 7, 17, 20, tzinfo=_UTC)
+
+    module.build_report_data_from_snapshots(
+        _snapshots(
+            module,
+            local_daily=[],
+            usage_since=_concurrent_usage_since(3),
+            now="2026-12-11T08:00:00+00:00",
+            harnesses=["claude"],
+        ),
+        quota_windows={"claude": {"session": window, "week": week}},
+        prefetch_starts=[extra],
+    )
+
+
+def test_quota_rows_read_their_starts_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(_OVERVIEW_SCRIPT.parent))
+    overview = _load_module(_OVERVIEW_SCRIPT, "harness_overview")
+    module = _load_module(_SCRIPT_PATH, "generate_report")
+    rows = [
+        {"label": "Session", "window_kind": "session", "resets_at": reset}
+        for reset in ("2026-12-11T09:00:00+00:00", "2026-12-11T10:00:00+00:00")
+    ]
+
+    overview.attach_local_usage(
+        [{"key": "claude", "usage": {"rows": rows}}],
+        {"module": module, "snapshots": {"usageSince": _concurrent_usage_since(2)}},
+        now=datetime.datetime(2026, 12, 11, 8, 0, tzinfo=_UTC),
+    )
+
+    assert all("local_usage" in row for row in rows)
 
 
 def test_quota_rows_measure_their_own_window_and_models(

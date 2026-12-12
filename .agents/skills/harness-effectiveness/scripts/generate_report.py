@@ -18,7 +18,8 @@ import subprocess
 import sys
 import tempfile
 import zoneinfo
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
@@ -442,7 +443,13 @@ def build_quota_window_data(
         Normalized window dictionary matching ``build_window_data`` schema plus ``windowRanges``.
     """
     selected_harnesses = _resolve_harnesses(harnesses)
-    normalized_quota = _normalize_quota_windows(quota_windows)
+    ranges = quota_window_ranges(
+        quota_windows,
+        window_kind=window_kind,
+        fallback_hours=fallback_hours,
+        now_utc=now_utc,
+        harnesses=selected_harnesses,
+    )
     zone = zoneinfo.ZoneInfo(timezone_name)
     today = now_utc.astimezone(zone).date().isoformat()
 
@@ -453,12 +460,7 @@ def build_quota_window_data(
     window_ranges: dict[str, dict[str, str]] = {}
     start_dates: list[str] = []
 
-    for harness_key in selected_harnesses:
-        start, end, source = _resolve_quota_range(
-            normalized_quota.get(harness_key, {}).get(window_kind),
-            fallback_hours=fallback_hours,
-            now_utc=now_utc,
-        )
+    for harness_key, (start, end, source) in ranges.items():
         window_ranges[harness_key] = {
             "start": start.isoformat(),
             "end": end.isoformat(),
@@ -528,6 +530,46 @@ def build_quota_window_data(
             "that moment is counted, so a session resumed after a reset contributes only its new usage."
         ),
     }
+
+
+def quota_window_ranges(
+    quota_windows: dict[str, dict[str, dict[str, str]]] | None,
+    *,
+    window_kind: str,
+    fallback_hours: float,
+    now_utc: datetime.datetime,
+    harnesses: list[str],
+) -> dict[str, tuple[datetime.datetime, datetime.datetime, str]]:
+    """Return each harness's ``(start, end, source)`` for one quota window kind, in harness order.
+
+    A harness without an explicit reset window gets a rolling window of ``fallback_hours`` ending now.
+    """
+    normalized_quota = _normalize_quota_windows(quota_windows)
+    return {
+        harness_key: _resolve_quota_range(
+            normalized_quota.get(harness_key, {}).get(window_kind),
+            fallback_hours=fallback_hours,
+            now_utc=now_utc,
+        )
+        for harness_key in harnesses
+    }
+
+
+def prefetch_usage(
+    usage_since: Callable[[datetime.datetime], dict[str, Any]],
+    starts: Iterable[datetime.datetime],
+) -> None:
+    """Warm a cached ``usage_since`` for every distinct start at once.
+
+    Each start is a full ``ccusage`` run over all local logs, and the runs do not depend on each
+    other, so running them in parallel takes about as long as the slowest one.
+    """
+    unique = list(dict.fromkeys(starts))
+    if len(unique) < 2:
+        return
+
+    with ThreadPoolExecutor(max_workers=min(len(unique), 8)) as pool:
+        list(pool.map(usage_since, unique))
 
 
 def build_usage_since(
@@ -894,8 +936,13 @@ def build_report_data_from_snapshots(
     snapshots: dict[str, Any],
     *,
     quota_windows: dict[str, dict[str, dict[str, str]]] | None = None,
+    prefetch_starts: Iterable[datetime.datetime] = (),
 ) -> dict[str, Any]:
-    """Assemble final REPORT_DATA from collected snapshots and optional quota windows."""
+    """Assemble final REPORT_DATA from collected snapshots and optional quota windows.
+
+    ``prefetch_starts`` are further window starts the caller will read from ``usageSince`` later;
+    they are read in the same parallel batch as the quota windows' own starts.
+    """
     selected_harnesses = snapshots["harnesses"]
     raw_windows = snapshots["rawWindows"]
     partial_date = snapshots["partialDate"]
@@ -978,6 +1025,21 @@ def build_report_data_from_snapshots(
         quota_source = raw_windows.get("30d") or raw_windows.get("7d")
         usage_since = snapshots["usageSince"]
         if quota_source and len(raw_windows) > 1 and usage_since is not None:
+            prefetch_usage(
+                usage_since,
+                [
+                    start
+                    for kind, hours in (("session", 5.0), ("week", 7.0 * 24.0))
+                    for start, _, _ in quota_window_ranges(
+                        merged_quota,
+                        window_kind=kind,
+                        fallback_hours=hours,
+                        now_utc=now_utc,
+                        harnesses=_resolve_harnesses(selected_harnesses),
+                    ).values()
+                ]
+                + list(prefetch_starts),
+            )
             session_win = build_quota_window_data(
                 "session",
                 "Session (5h)",

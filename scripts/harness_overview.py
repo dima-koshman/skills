@@ -962,6 +962,193 @@ def plugin_hooks(harness: Harness, path: Path, name: str) -> None:
         )
 
 
+# ---------------------------------------------------------------- subscription usage
+# Each reader returns {source, as_of, rows: [{label, used, resets, window_kind, resets_at}], raw, ...}.
+
+
+def claude_usage() -> dict:
+    raw = run(["claude", "-p", "/usage"], GLOBAL_CWD, timeout=90)
+    return {
+        "source": "claude -p /usage",
+        "as_of": "now",
+        "rows": parse_claude_usage_rows(raw),
+        "raw": mask(raw.strip()),
+    }
+
+
+def parse_claude_usage_rows(raw: str) -> list[dict]:
+    """Limit rows from `claude -p /usage` lines like "Current session: 29% used · resets Dec 13 at 3am (Asia/Baku)"."""
+    rows = []
+    for label, used, resets in re.findall(
+        # Other "· ..." details (e.g. "41m of 5h", "day 2 of 7") may sit between "used" and "resets".
+        r"^(Current [^:]+): (\d+)% used(?:.*? · resets (.+))?.*$",
+        raw,
+        re.M,
+    ):
+        clean_label = label.removeprefix("Current ").capitalize()
+        lower_lbl = clean_label.lower()
+        window_kind = (
+            "session"
+            if "session" in lower_lbl
+            else ("week" if "week" in lower_lbl else None)
+        )
+        reset_dt = parse_claude_reset(resets)
+        rows.append(
+            {
+                "label": clean_label,
+                "used": int(used),
+                "resets": resets,
+                "window_kind": window_kind,
+                "resets_at": reset_dt.isoformat() if reset_dt else None,
+            }
+        )
+    return rows
+
+
+def codex_usage() -> dict:
+    """Live limits from the app-server's account/rateLimits/read (the JSON-RPC API the IDE extensions use)."""
+    proc = subprocess.Popen(
+        ["codex", "app-server"],
+        cwd=GLOBAL_CWD,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+
+    def call(msg: dict) -> dict:
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        while sel.select(timeout=30):
+            line = proc.stdout.readline()
+            if not line:
+                break
+            reply = json.loads(line)
+            if reply.get("id") == msg.get("id"):
+                if "error" in reply:
+                    raise RuntimeError(reply["error"].get("message", reply["error"]))
+                return reply.get("result", {})
+        raise TimeoutError("no reply from codex app-server")
+
+    try:
+        call(
+            {
+                "id": 1,
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "harness-overview", "version": "1"}},
+            }
+        )
+        proc.stdin.write(json.dumps({"method": "initialized"}) + "\n")
+        result = call({"id": 2, "method": "account/rateLimits/read"})
+    finally:
+        proc.kill()
+        proc.wait()
+    limits = result.get("rateLimits") or {}
+    rows = []
+    for key in ("primary", "secondary"):
+        if w := limits.get(key):
+            minutes = w.get("windowDurationMins") or 0
+            label = (
+                "5-hour window"
+                if minutes == 300
+                else "Weekly"
+                if minutes == 10080
+                else f"{minutes // 60} h window"
+            )
+            window_kind = (
+                "session" if minutes == 300 else ("week" if minutes == 10080 else None)
+            )
+            reset_dt = parse_reset_dt(w.get("resetsAt"))
+            rows.append(
+                {
+                    "label": label,
+                    "used": round(w.get("usedPercent", 0)),
+                    "resets": local_time(w.get("resetsAt")),
+                    "window_kind": window_kind,
+                    "resets_at": reset_dt.isoformat() if reset_dt else None,
+                }
+            )
+    credits = result.get("rateLimitResetCredits") or {}
+    resets = [
+        {
+            "title": c.get("title") or "reset",
+            "expires": local_time(c.get("expiresAt"))
+            if c.get("expiresAt")
+            else "never",
+        }
+        for c in sorted(
+            credits.get("credits") or [],
+            key=lambda c: c.get("expiresAt") or float("inf"),
+        )
+        if c.get("status") == "available"
+    ]
+    return {
+        "source": "codex app-server: account/rateLimits/read",
+        "as_of": "now",
+        "plan": limits.get("planType") or "",
+        "rows": rows,
+        "resets_available": credits.get("availableCount"),
+        "resets": resets,
+        "raw": mask(
+            json.dumps({k: v for k, v in result.items() if k != "accountId"}, indent=2)
+        ),
+    }
+
+
+def opencode_usage() -> dict:
+    raw = run(["opencode", "stats", "--days", "7"], GLOBAL_CWD, timeout=90)
+    return {
+        "source": "opencode stats --days 7 (local token totals; the subscription's limits are not exposed)",
+        "as_of": "now",
+        "rows": [],
+        "raw": mask(raw.strip()),
+    }
+
+
+def agy_usage() -> dict:
+    raw = run(["agy", "-p", "/quota"], GLOBAL_CWD, timeout=90)
+    rows = []
+    for group, label, remaining, resets in re.findall(
+        r"^([^\t\n]+)\t([^\t\n]+)\t(\d+)%\t(\S+)$", raw, re.M
+    ):
+        clean_suffix = label.replace(" Limit Remaining", "").lower()
+        window_kind = (
+            "session"
+            if any(
+                tok in clean_suffix
+                for tok in ("five hour", "5 hour", "5-hour", "5h", "session")
+            )
+            else ("week" if "week" in clean_suffix else None)
+        )
+        reset_dt = parse_reset_dt(resets)
+        rows.append(
+            {
+                "label": f"{group}: {clean_suffix}",
+                "used": 100 - int(remaining),
+                "resets": local_time(resets),
+                "window_kind": window_kind,
+                "resets_at": reset_dt.isoformat() if reset_dt else None,
+            }
+        )
+    rows = sort_agy_usage_rows(rows)
+    return {
+        "source": "agy -p /quota",
+        "as_of": "now",
+        "rows": rows,
+        "raw": mask(raw.strip()),
+    }
+
+
+USAGE_READERS = {
+    "claude": claude_usage,
+    "codex": codex_usage,
+    "agy": agy_usage,
+    "opencode": opencode_usage,
+}
+
+
 # ---------------------------------------------------------------- Claude Code
 
 
@@ -1036,36 +1223,6 @@ def claude(cwd: Path, project: Path | None, usage: bool) -> Harness:
                 "upfront": "deferred until searched (ToolSearch)",
                 "detail": "default: MCP tools are deferred and loaded through the ToolSearch tool",
             }
-
-    def read_usage():
-        raw = run(["claude", "-p", "/usage"], GLOBAL_CWD, timeout=90)
-        rows = []
-        for label, used, resets in re.findall(
-            r"^(Current [^:]+): (\d+)% used(?: · resets (.+))?$", raw, re.M
-        ):
-            clean_label = label.removeprefix("Current ").capitalize()
-            lower_lbl = clean_label.lower()
-            window_kind = (
-                "session"
-                if "session" in lower_lbl
-                else ("week" if "week" in lower_lbl else None)
-            )
-            reset_dt = parse_claude_reset(resets)
-            rows.append(
-                {
-                    "label": clean_label,
-                    "used": int(used),
-                    "resets": resets,
-                    "window_kind": window_kind,
-                    "resets_at": reset_dt.isoformat() if reset_dt else None,
-                }
-            )
-        h.usage = {
-            "source": "claude -p /usage",
-            "as_of": "now",
-            "rows": rows,
-            "raw": mask(raw.strip()),
-        }
 
     specs: dict[str, dict] = {}
     marketplaces = read_json(HOME / ".claude/plugins/known_marketplaces.json")
@@ -1231,7 +1388,7 @@ def claude(cwd: Path, project: Path | None, usage: bool) -> Harness:
     attempt(h, "hooks", hooks)
     attempt(h, "instruction files", prompts)
     if usage:
-        attempt(h, "claude -p /usage", read_usage)
+        attempt(h, "claude -p /usage", lambda: setattr(h, "usage", claude_usage()))
     if CAPTURE:
         attempt(h, "request capture", capture)
     else:
@@ -1287,105 +1444,6 @@ def codex(cwd: Path, project: Path | None, usage: bool) -> Harness:
                 "detail": "feature flags: "
                 + ", ".join(f"{k}={v}" for k, v in flags.items()),
             }
-
-    def read_usage():
-        """Live limits from the app-server's account/rateLimits/read (the JSON-RPC API the IDE extensions use)."""
-        proc = subprocess.Popen(
-            ["codex", "app-server"],
-            cwd=GLOBAL_CWD,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ)
-
-        def call(msg: dict) -> dict:
-            proc.stdin.write(json.dumps(msg) + "\n")
-            proc.stdin.flush()
-            while sel.select(timeout=30):
-                line = proc.stdout.readline()
-                if not line:
-                    break
-                reply = json.loads(line)
-                if reply.get("id") == msg.get("id"):
-                    if "error" in reply:
-                        raise RuntimeError(
-                            reply["error"].get("message", reply["error"])
-                        )
-                    return reply.get("result", {})
-            raise TimeoutError("no reply from codex app-server")
-
-        try:
-            call(
-                {
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "clientInfo": {"name": "harness-overview", "version": "1"}
-                    },
-                }
-            )
-            proc.stdin.write(json.dumps({"method": "initialized"}) + "\n")
-            result = call({"id": 2, "method": "account/rateLimits/read"})
-        finally:
-            proc.kill()
-            proc.wait()
-        limits = result.get("rateLimits") or {}
-        rows = []
-        for key in ("primary", "secondary"):
-            if w := limits.get(key):
-                minutes = w.get("windowDurationMins") or 0
-                label = (
-                    "5-hour window"
-                    if minutes == 300
-                    else "Weekly"
-                    if minutes == 10080
-                    else f"{minutes // 60} h window"
-                )
-                window_kind = (
-                    "session"
-                    if minutes == 300
-                    else ("week" if minutes == 10080 else None)
-                )
-                reset_dt = parse_reset_dt(w.get("resetsAt"))
-                rows.append(
-                    {
-                        "label": label,
-                        "used": round(w.get("usedPercent", 0)),
-                        "resets": local_time(w.get("resetsAt")),
-                        "window_kind": window_kind,
-                        "resets_at": reset_dt.isoformat() if reset_dt else None,
-                    }
-                )
-        credits = result.get("rateLimitResetCredits") or {}
-        resets = [
-            {
-                "title": c.get("title") or "reset",
-                "expires": local_time(c.get("expiresAt"))
-                if c.get("expiresAt")
-                else "never",
-            }
-            for c in sorted(
-                credits.get("credits") or [],
-                key=lambda c: c.get("expiresAt") or float("inf"),
-            )
-            if c.get("status") == "available"
-        ]
-        h.usage = {
-            "source": "codex app-server: account/rateLimits/read",
-            "as_of": "now",
-            "plan": limits.get("planType") or "",
-            "rows": rows,
-            "resets_available": credits.get("availableCount"),
-            "resets": resets,
-            "raw": mask(
-                json.dumps(
-                    {k: v for k, v in result.items() if k != "accountId"}, indent=2
-                )
-            ),
-        }
 
     def servers():
         pending = []
@@ -1537,7 +1595,9 @@ def codex(cwd: Path, project: Path | None, usage: bool) -> Harness:
     attempt(h, "instruction files", prompts)
     attempt(h, "codex plugin list", plugins)
     if usage:
-        attempt(h, "codex app-server rateLimits", read_usage)
+        attempt(
+            h, "codex app-server rateLimits", lambda: setattr(h, "usage", codex_usage())
+        )
     return h
 
 
@@ -1709,15 +1769,6 @@ def opencode(cwd: Path, project: Path | None, usage: bool) -> Harness:
             f"captured: opencode run --standalone with a mock provider impersonating {model_id}",
         )
 
-    def read_usage():
-        raw = run(["opencode", "stats", "--days", "7"], GLOBAL_CWD, timeout=90)
-        h.usage = {
-            "source": "opencode stats --days 7 (local token totals; the subscription's limits are not exposed)",
-            "as_of": "now",
-            "rows": [],
-            "raw": mask(raw.strip()),
-        }
-
     def prompts():
         if (cfg_dir / "AGENTS.md").is_file():
             add_prompt(h, "global ~/.config/opencode/AGENTS.md", cfg_dir / "AGENTS.md")
@@ -1744,7 +1795,7 @@ def opencode(cwd: Path, project: Path | None, usage: bool) -> Harness:
         h.request = SKIPPED_CAPTURE
     attempt(h, "instruction files", prompts)
     if usage:
-        attempt(h, "opencode stats", read_usage)
+        attempt(h, "opencode stats", lambda: setattr(h, "usage", opencode_usage()))
     return h
 
 
@@ -1779,39 +1830,6 @@ def antigravity(cwd: Path, project: Path | None, usage: bool) -> Harness:
         "model",
         lambda: setattr(h, "model", read_json(settings).get("model", "default")),
     )
-
-    def read_usage():
-        raw = run(["agy", "-p", "/quota"], GLOBAL_CWD, timeout=90)
-        rows = []
-        for group, label, remaining, resets in re.findall(
-            r"^([^\t\n]+)\t([^\t\n]+)\t(\d+)%\t(\S+)$", raw, re.M
-        ):
-            clean_suffix = label.replace(" Limit Remaining", "").lower()
-            window_kind = (
-                "session"
-                if any(
-                    tok in clean_suffix
-                    for tok in ("five hour", "5 hour", "5-hour", "5h", "session")
-                )
-                else ("week" if "week" in clean_suffix else None)
-            )
-            reset_dt = parse_reset_dt(resets)
-            rows.append(
-                {
-                    "label": f"{group}: {clean_suffix}",
-                    "used": 100 - int(remaining),
-                    "resets": local_time(resets),
-                    "window_kind": window_kind,
-                    "resets_at": reset_dt.isoformat() if reset_dt else None,
-                }
-            )
-        rows = sort_agy_usage_rows(rows)
-        h.usage = {
-            "source": "agy -p /quota",
-            "as_of": "now",
-            "rows": rows,
-            "raw": mask(raw.strip()),
-        }
 
     def servers():
         pending = []
@@ -1885,7 +1903,7 @@ def antigravity(cwd: Path, project: Path | None, usage: bool) -> Harness:
     }
     attempt(h, "instruction files", prompts)
     if usage:
-        attempt(h, "agy -p /quota", read_usage)
+        attempt(h, "agy -p /quota", lambda: setattr(h, "usage", agy_usage()))
     return h
 
 
@@ -2105,6 +2123,20 @@ def extract_quota_windows(
     return out
 
 
+def measured_quota_rows(
+    harnesses: list[dict], now: datetime | None = None
+) -> list[tuple[str, dict, datetime, list[str]]]:
+    """``(harness key, row, window start, model families)`` for each quota row that gets a local cost."""
+    measured = []
+    for h in harnesses:
+        for row in (h.get("usage") or {}).get("rows") or []:
+            window = quota_range(row, now)
+            families = quota_model_families(str(row.get("label", "")))
+            if window is not None and families is not None:
+                measured.append((h["key"], row, window[0], families))
+    return measured
+
+
 def attach_local_usage(
     harnesses: list[dict], bundle: dict, now: datetime | None = None
 ) -> None:
@@ -2113,16 +2145,12 @@ def attach_local_usage(
     if usage_since is None:
         return
 
-    for h in harnesses:
-        for row in (h.get("usage") or {}).get("rows") or []:
-            window = quota_range(row, now)
-            families = quota_model_families(str(row.get("label", "")))
-            if window is None or families is None:
-                continue
-
-            row["local_usage"] = bundle["module"].measure_usage(
-                usage_since(window[0]), h["key"], families
-            )
+    measured = measured_quota_rows(harnesses, now)
+    bundle["module"].prefetch_usage(usage_since, [start for _, _, start, _ in measured])
+    for key, row, start, families in measured:
+        row["local_usage"] = bundle["module"].measure_usage(
+            usage_since(start), key, families
+        )
 
 
 def _load_effectiveness_module():
@@ -2161,13 +2189,16 @@ def _fetch_effectiveness_snapshots(
 def _build_effectiveness_from_snapshots(
     bundle: dict,
     quota_windows: dict[str, dict[str, dict[str, str]]] | None = None,
+    prefetch_starts: list[datetime] | None = None,
 ) -> dict:
     if "error" in bundle:
         return {"error": bundle["error"]}
 
     try:
         return bundle["module"].build_report_data_from_snapshots(
-            bundle["snapshots"], quota_windows=quota_windows
+            bundle["snapshots"],
+            quota_windows=quota_windows,
+            prefetch_starts=prefetch_starts or [],
         )
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
@@ -2321,7 +2352,12 @@ def main() -> None:
         else:
             bundle = eff_future.result()
             effectiveness = _build_effectiveness_from_snapshots(
-                bundle, quota_windows=extract_quota_windows(harnesses)
+                bundle,
+                quota_windows=extract_quota_windows(harnesses),
+                # attach_local_usage reads these next: fetch them in the same parallel batch
+                prefetch_starts=[
+                    start for _, _, start, _ in measured_quota_rows(harnesses)
+                ],
             )
             if "error" not in effectiveness:
                 try:
